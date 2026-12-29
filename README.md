@@ -51,10 +51,10 @@ discord rpc config is intentionally kept out of git (`src/DiscordConfig.h` is ig
 tbh this isnt some grand open-source project im super proud of or trying to reinvent the wheel with. its mostly a practical tool built to solve my own annoyance.
 
 - **my role:** architecture, feature design, UI/UX direction, testing, bug hunting, and fixing whatever broke or felt annoying to use.
-- **code:** built heavily alongside AI coding assistants to speed things up. i designed how the modules and features should work, directed the fixes, and tweaked the behavior until it actually felt good to use.
+- **code:** ai coded, but not vibecode, no worries. built alongside AI coding assistants to speed things up — i designed how the modules and features should work, directed the fixes, and tweaked the behavior until it actually felt good to use.
 
 if youre looking for a fully hand-crafted enterprise codebase, this aint it. if you just want a fast native launcher that works for heavy packs, feel free to check it out.
 
 ## status
 
-early pre-release (`0.9.2`). things might break or look rough around the edges depending on your setup, especially on some showcase themes where background contrast is still being tuned.
+early pre-release (`0.9.2`). things might still break or look rough around the edges depending on your setup, so expect occasional updates and fixes.
