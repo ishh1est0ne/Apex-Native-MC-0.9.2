@@ -26,6 +26,7 @@ if errorlevel 1 (
     echo [ERROR] Failed to initialize MSVC environment.
     exit /b 1
 )
+set "VSLANG=1033"
 
 set "BUILD_TYPE=%~1"
 if "%BUILD_TYPE%"=="" set "BUILD_TYPE=Release"
@@ -35,7 +36,7 @@ cmake -S "%~dp0." -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=%BUILD_TYPE%
 if errorlevel 1 exit /b 1
 
 echo [INFO] Building ApexNativeMC, ApexPublisher, ApexInstaller, and launcher_tests...
-cmake --build "%~dp0build" --parallel
+cmake --build "%~dp0build" --clean-first --parallel
 if errorlevel 1 exit /b 1
 
 echo [INFO] Build succeeded:
