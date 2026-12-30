@@ -2187,7 +2187,11 @@ void LauncherUI::RenderBottomBar(const ThemeConfig& t, float x, float width, flo
 }
 
 void LauncherUI::RenderModals(const ThemeConfig& t) {
-    if (activeModal_ == ActiveModal::None || modalAnim_ < 0.01f) return;
+    if (activeModal_ == ActiveModal::None) {
+        lastFocusedModal_ = ActiveModal::None;
+        return;
+    }
+    if (modalAnim_ < 0.01f) return;
 
     const float eased = Animator::EaseOutCubic(modalAnim_);
     const float yOffset = (1.0f - eased) * 20.0f;
@@ -2201,12 +2205,16 @@ void LauncherUI::RenderModals(const ThemeConfig& t) {
     ImGui::Begin("##ModalBackdrop", nullptr,
                  ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
                  ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings |
-                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing);
+                 ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoFocusOnAppearing |
+                 ImGuiWindowFlags_NoBringToFrontOnFocus);
     ImGui::End();
     ImGui::PopStyleVar(2);
     ImGui::PopStyleColor();
 
-    ImGui::SetNextWindowFocus();
+    if (activeModal_ != lastFocusedModal_) {
+        ImGui::SetNextWindowFocus();
+        lastFocusedModal_ = activeModal_;
+    }
 
     switch (activeModal_) {
         case ActiveModal::CreateLocal:     RenderModalCreateLocal(t, eased, yOffset); break;
@@ -3149,7 +3157,7 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
 void LauncherUI::RenderModalSettings(const ThemeConfig& t, float alpha, float yOffset) {
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
     const float W = std::min(760.0f, disp.x - 80.0f);
-    const float H = std::min(580.0f, disp.y - 60.0f);
+    const float H = std::min(670.0f, disp.y - 40.0f);
     ImGui::SetNextWindowPos(ImVec2((disp.x - W) * 0.5f, (disp.y - H) * 0.5f + yOffset));
     ImGui::SetNextWindowSize(ImVec2(W, H));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);

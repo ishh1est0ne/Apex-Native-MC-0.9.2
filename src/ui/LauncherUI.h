@@ -190,6 +190,7 @@ private:
 
     // Modal state
     ActiveModal activeModal_ = ActiveModal::None;
+    ActiveModal lastFocusedModal_ = ActiveModal::None;
     float modalAnim_ = 0.0f;
 
     // Shared version lists
