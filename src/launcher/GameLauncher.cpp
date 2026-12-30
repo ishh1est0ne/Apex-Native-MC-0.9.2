@@ -241,7 +241,8 @@ LaunchCommand BuildLaunchCommand(const LaunchOptions& opts, const json& versionJ
     cmd.executable = opts.launcherConfig.EffectiveJavaPath(opts.instance);
     const std::string playerName = opts.launcherConfig.playerName.empty()
         ? "Player" : opts.launcherConfig.playerName;
-    cmd.offlineUuid = core::crypto::OfflineUuid(playerName);
+    const std::string customUuid = config::NormalizeUuidString(opts.launcherConfig.customUuid);
+    cmd.offlineUuid = customUuid.empty() ? core::crypto::OfflineUuid(playerName) : customUuid;
 
     const int maxRamMb = std::max(512, opts.launcherConfig.EffectiveRamMb(opts.instance));
     const int minRamMb = std::min(maxRamMb, std::max(512, std::min(1024, maxRamMb / 2)));

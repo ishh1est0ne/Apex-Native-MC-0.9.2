@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <mutex>
 #include <set>
@@ -30,6 +31,14 @@ constexpr const char* kNeoForgeMavenBase =
     "https://maven.neoforged.net/releases/net/neoforged/neoforge";
 constexpr const char* kMojangAssetsBase =
     "https://resources.download.minecraft.net";
+constexpr const char* kOfflineLanModUrl =
+    "https://cdn.modrinth.com/data/SqnBX2qd/versions/C1Wg17Qf/lanserverproperties-1.13.2-neoforge.jar";
+constexpr const char* kOfflineLanModSha1 =
+    "96fa378bcfb822f753366fded4991f1eeba78e21";
+constexpr const char* kOfflineLanCacheFile =
+    "lanserverproperties-1.13.2-neoforge.jar";
+constexpr const char* kOfflineLanInstanceFile =
+    "_apex_offline_lan.jar";
 
 std::string ExtractVersionKey(const json& lib) {
     if (!lib.contains("name") || !lib["name"].is_string()) return {};
@@ -251,49 +260,83 @@ bool RunParallelDownloads(const std::vector<DownloadTask>& tasks,
                           std::string& outError) {
     if (tasks.empty()) return true;
 
-    std::atomic<size_t> nextIdx{0};
     std::atomic<size_t> doneCount{0};
-    std::atomic<bool> failed{false};
-    std::mutex errMutex;
-    std::string firstError;
+    const size_t totalTasks = tasks.size();
 
-    const size_t workerCount = std::min(maxThreads, tasks.size());
-    std::vector<std::jthread> workers;
-    workers.reserve(workerCount);
+    auto runPass = [&](const std::vector<DownloadTask>& passTasks,
+                       size_t threads,
+                       std::vector<DownloadTask>& outFailed,
+                       std::string& outFirstError) {
+        std::atomic<size_t> nextIdx{0};
+        std::mutex failMutex;
+        outFailed.clear();
+        outFirstError.clear();
 
-    for (size_t w = 0; w < workerCount; ++w) {
-        workers.emplace_back([&]() {
-            for (;;) {
-                if (st.stop_requested() || failed.load(std::memory_order_acquire)) {
-                    return;
-                }
-                const size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                if (idx >= tasks.size()) return;
+        const size_t workerCount = std::min(std::max<size_t>(1, threads), passTasks.size());
+        std::vector<std::jthread> workers;
+        workers.reserve(workerCount);
 
-                std::string localErr;
-                if (!DownloadWithSha1(tasks[idx].url, tasks[idx].dest, tasks[idx].sha1, st, localErr)) {
-                    bool expected = false;
-                    if (failed.compare_exchange_strong(expected, true)) {
-                        std::lock_guard lock(errMutex);
-                        firstError = localErr;
+        for (size_t w = 0; w < workerCount; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    if (st.stop_requested()) return;
+                    const size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= passTasks.size()) return;
+
+                    std::string localErr;
+                    if (!DownloadWithSha1(passTasks[idx].url, passTasks[idx].dest, passTasks[idx].sha1, st, localErr)) {
+                        if (st.stop_requested()) return;
+                        std::lock_guard lock(failMutex);
+                        if (outFirstError.empty()) {
+                            outFirstError = localErr;
+                        }
+                        outFailed.push_back(passTasks[idx]);
+                        continue;
                     }
-                    return;
+                    const size_t done = doneCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (onProgress) {
+                        onProgress(done, totalTasks);
+                    }
                 }
-                const size_t done = doneCount.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (onProgress) {
-                    onProgress(done, tasks.size());
-                }
-            }
-        });
-    }
-    workers.clear(); // joins all jthreads
+            });
+        }
+        workers.clear(); // joins all jthreads
+    };
+
+    std::vector<DownloadTask> failedTasks;
+    std::string firstError;
+    runPass(tasks, maxThreads, failedTasks, firstError);
 
     if (st.stop_requested()) {
         outError = i18n::Tr("Загрузка отменена", "Download canceled");
         return false;
     }
-    if (failed.load()) {
-        outError = firstError;
+
+    // Second-pass retry for transient failures (e.g., 12030 / dropped keep-alive on large asset batches)
+    if (!failedTasks.empty()) {
+        for (int ms = 0; ms < 1500; ms += 50) {
+            if (st.stop_requested()) {
+                outError = i18n::Tr("Загрузка отменена", "Download canceled");
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        const std::vector<DownloadTask> retryTasks = std::move(failedTasks);
+        failedTasks.clear();
+        firstError.clear();
+        runPass(retryTasks, 2, failedTasks, firstError);
+
+        if (st.stop_requested()) {
+            outError = i18n::Tr("Загрузка отменена", "Download canceled");
+            return false;
+        }
+    }
+
+    if (!failedTasks.empty()) {
+        outError = !firstError.empty()
+                       ? firstError
+                       : i18n::Tr("Не удалось загрузить часть файлов", "Failed to download some files");
         return false;
     }
     return true;
@@ -503,7 +546,7 @@ bool EnsureVanillaInstalled(const fs::path& sharedDir,
 
             if (!assetTasks.empty()) {
                 const bool ok = RunParallelDownloads(
-                    assetTasks, 6,
+                    assetTasks, 4,
                     [&](size_t done, size_t total) {
                         if (progressCb) {
                             const float p = 0.46f + 0.34f * (static_cast<float>(done) / static_cast<float>(total));
@@ -689,6 +732,74 @@ std::string FindJavaExeInDir(const fs::path& root) {
         }
     }
     return {};
+}
+
+bool IsNonEmptyFile(const fs::path& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p, ec) && fs::file_size(p, ec) > 0 && !ec;
+}
+
+std::string ExtractGameArgValue(const json& versionJson, const std::string& flag) {
+    if (!versionJson.contains("arguments") || !versionJson["arguments"].is_object()) return {};
+    const auto& args = versionJson["arguments"];
+    if (!args.contains("game") || !args["game"].is_array()) return {};
+
+    bool takeNext = false;
+    for (const auto& entry : args["game"]) {
+        if (entry.is_string()) {
+            const std::string val = entry.get<std::string>();
+            if (takeNext) return val;
+            if (val == flag) takeNext = true;
+        } else if (entry.is_object() && entry.contains("values") && entry["values"].is_array()) {
+            for (const auto& v : entry["values"]) {
+                if (!v.is_string()) continue;
+                const std::string val = v.get<std::string>();
+                if (takeNext) return val;
+                if (val == flag) takeNext = true;
+            }
+        }
+    }
+    return {};
+}
+
+bool IsNeoForgeInstallComplete(const fs::path& sharedDir,
+                               const fs::path& nfJsonPath,
+                               const std::string& mcVersion,
+                               const std::string& loaderVersion) {
+    if (!IsNonEmptyFile(nfJsonPath)) return false;
+
+    json nfJson;
+    {
+        std::ifstream nf(nfJsonPath);
+        if (!nf.is_open()) return false;
+        try {
+            nf >> nfJson;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    const fs::path nfClientJar =
+        sharedDir / "libraries" / "net" / "neoforged" / "neoforge" /
+        core::Utf8ToPath(loaderVersion) /
+        core::Utf8ToPath("neoforge-" + loaderVersion + "-client.jar");
+    if (!IsNonEmptyFile(nfClientJar)) {
+        return false;
+    }
+
+    const std::string neoFormVer = ExtractGameArgValue(nfJson, "--fml.neoFormVersion");
+    if (!neoFormVer.empty()) {
+        const std::string dirName = mcVersion + "-" + neoFormVer;
+        const fs::path srgJar =
+            sharedDir / "libraries" / "net" / "minecraft" / "client" /
+            core::Utf8ToPath(dirName) /
+            core::Utf8ToPath("client-" + dirName + "-srg.jar");
+        if (!IsNonEmptyFile(srgJar)) {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 } // namespace
@@ -892,7 +1003,9 @@ InstallResult EnsureInstalled(const fs::path& sharedDir,
         const fs::path nfJsonPath =
             sharedDir / "versions" / core::Utf8ToPath(nfId) / core::Utf8ToPath(nfId + ".json");
 
-        if (!fs::is_regular_file(nfJsonPath, ec)) {
+        if (!IsNeoForgeInstallComplete(sharedDir, nfJsonPath, inst.mcVersion, inst.loaderVersion)) {
+            // Remove any partial/corrupt NeoForge JSON before re-running installer
+            fs::remove(nfJsonPath, ec);
             const fs::path installersDir = sharedDir / "installers";
             fs::create_directories(installersDir, ec);
             const std::string installerName = "neoforge-" + inst.loaderVersion + "-installer.jar";
@@ -968,7 +1081,9 @@ InstallResult EnsureInstalled(const fs::path& sharedDir,
                 },
                 st, exitCode, err);
 
-            if (!launched || exitCode != 0 || !fs::is_regular_file(nfJsonPath, ec)) {
+            if (!launched || exitCode != 0 ||
+                !IsNeoForgeInstallComplete(sharedDir, nfJsonPath, inst.mcVersion, inst.loaderVersion)) {
+                fs::remove(nfJsonPath, ec);
                 if (sawMissingZipFs) {
                     result.error = i18n::Tr(
                         "Выбранная Java не содержит модуль jdk.zipfs (например, урезанная JRE TLauncher). Выберите полную Java 21 (java-runtime-delta или Adoptium JDK 21) в настройках.",
@@ -1003,6 +1118,57 @@ InstallResult EnsureInstalled(const fs::path& sharedDir,
 
     if (progressCb) progressCb(1.0f, i18n::Tr("Готово к запуску", "Ready to launch"));
     return ResolveEffectiveVersionJson(sharedDir, inst);
+}
+
+void SyncOfflineLanHelperMod(const fs::path& sharedDir,
+                             const fs::path& instanceDir,
+                             const config::InstanceConfig& inst,
+                             bool enabled,
+                             std::stop_token st) {
+    std::error_code ec;
+    const fs::path modsDir = instanceDir / "mods";
+    const fs::path targetJar = modsDir / kOfflineLanInstanceFile;
+
+    if (!enabled) {
+        if (fs::exists(targetJar, ec)) {
+            fs::remove(targetJar, ec);
+        }
+        return;
+    }
+
+    if (inst.loader != config::LoaderType::NeoForge || inst.mcVersion != "1.21.1") {
+        return;
+    }
+
+    fs::create_directories(modsDir, ec);
+
+    // If user already has LAN Server Properties installed manually, avoid duplicate mod ID crash
+    for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string fname = core::ToLowerAscii(core::PathToUtf8(entry.path().filename()));
+        if (fname.rfind("lanserverproperties", 0) == 0 && fname.ends_with(".jar")) {
+            if (fs::exists(targetJar, ec)) {
+                fs::remove(targetJar, ec);
+            }
+            return;
+        }
+    }
+
+    const fs::path cacheDir = sharedDir / "mods_cache";
+    const fs::path cacheJar = cacheDir / kOfflineLanCacheFile;
+    fs::create_directories(cacheDir, ec);
+
+    if (!CheckFileSha1(cacheJar, kOfflineLanModSha1, st)) {
+        std::string dlErr;
+        if (!DownloadWithSha1(kOfflineLanModUrl, cacheJar, kOfflineLanModSha1, st, dlErr)) {
+            // Non-fatal: do not block game launch if Modrinth CDN is unreachable
+            return;
+        }
+    }
+
+    if (!CheckFileSha1(targetJar, kOfflineLanModSha1, st)) {
+        fs::copy_file(cacheJar, targetJar, fs::copy_options::overwrite_existing, ec);
+    }
 }
 
 } // namespace mcl::installer

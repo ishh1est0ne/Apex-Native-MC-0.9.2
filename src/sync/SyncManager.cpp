@@ -53,10 +53,57 @@ bool IsProtectedPath(std::string_view relPath) {
         norm == "config/embeddium-options.json" ||
         norm == "config/iris.properties" ||
         norm == "config/oculus.properties" ||
-        norm == "config/jei/bookmarks.ini") {
+        norm == "config/jei/bookmarks.ini" ||
+        norm == "mods/_apex_offline_lan.jar") {
         return true;
     }
     return false;
+}
+
+std::string NormalizeManifestUrl(const std::string& rawInput) {
+    std::string trimmed = core::Trim(rawInput);
+    if (trimmed.empty()) return {};
+
+    // Allow bare IP / host ("100.121.112.61" or "100.121.112.61:8080")
+    const bool hadScheme = (trimmed.find("://") != std::string::npos);
+    if (!hadScheme) {
+        trimmed = "http://" + trimmed;
+    }
+
+    const size_t schemeEnd = trimmed.find("://");
+    const size_t authStart = (schemeEnd == std::string::npos) ? 0 : (schemeEnd + 3);
+    const size_t pathStart = trimmed.find('/', authStart);
+    const std::string hostPort = (pathStart == std::string::npos)
+        ? trimmed.substr(authStart)
+        : trimmed.substr(authStart, pathStart - authStart);
+
+    const bool hasJson = (core::ToLowerAscii(trimmed).find(".json") != std::string::npos);
+    const bool isHttp = (core::ToLowerAscii(trimmed.substr(0, 7)) == "http://");
+    const bool looksLikePrivateIp =
+        hostPort.rfind("100.", 0) == 0 ||
+        hostPort.rfind("192.168.", 0) == 0 ||
+        hostPort.rfind("10.", 0) == 0 ||
+        hostPort.rfind("172.", 0) == 0 ||
+        hostPort.rfind("26.", 0) == 0 ||
+        hostPort.rfind("127.", 0) == 0;
+
+    // Default to :8080 for bare host inputs or private/Tailscale IP URLs without explicit .json path
+    if (!hostPort.empty() && hostPort.find(':') == std::string::npos && isHttp &&
+        (!hadScheme || (!hasJson && looksLikePrivateIp))) {
+        const size_t insertPos = authStart + hostPort.size();
+        trimmed.insert(insertPos, ":8080");
+    }
+
+    if (!hasJson) {
+        while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
+        const size_t slashAfterHost = trimmed.find('/', authStart);
+        if (slashAfterHost == std::string::npos) {
+            trimmed += "/pack/manifest.json";
+        } else {
+            trimmed += "/manifest.json";
+        }
+    }
+    return trimmed;
 }
 
 namespace {
@@ -157,20 +204,28 @@ FetchManifestResult FetchManifest(const std::string& url,
                                   const std::string& authToken,
                                   std::stop_token st) {
     FetchManifestResult res;
-    std::string trimmed = core::Trim(url);
+    std::string trimmed = NormalizeManifestUrl(url);
     if (trimmed.empty()) {
         res.error = i18n::Tr("URL манифеста пуст", "Manifest URL is empty");
         return res;
     }
-    // Convenience: if user passes host/dir without manifest.json, append it
-    if (core::ToLowerAscii(trimmed).find(".json") == std::string::npos) {
-        while (!trimmed.empty() && trimmed.back() == '/') trimmed.pop_back();
-        trimmed += "/manifest.json";
-    }
 
     core::http::HttpOptions opts;
     opts.authToken = authToken;
-    const auto httpRes = core::http::GetString(trimmed, opts, st);
+    auto httpRes = core::http::GetString(trimmed, opts, st);
+    // Convenience fallback: if /pack/manifest.json returned 404, also try /manifest.json
+    if (!httpRes.ok && httpRes.statusCode == 404) {
+        const std::string suffix = "/pack/manifest.json";
+        if (trimmed.size() > suffix.size() &&
+            core::ToLowerAscii(trimmed.substr(trimmed.size() - suffix.size())) == suffix) {
+            const std::string altUrl = trimmed.substr(0, trimmed.size() - suffix.size()) + "/manifest.json";
+            const auto altRes = core::http::GetString(altUrl, opts, st);
+            if (altRes.ok) {
+                trimmed = altUrl;
+                httpRes = altRes;
+            }
+        }
+    }
     if (!httpRes.ok) {
         res.error = httpRes.error;
         return res;

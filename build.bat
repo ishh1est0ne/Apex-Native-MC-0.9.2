@@ -41,6 +41,6 @@ if errorlevel 1 exit /b 1
 echo [INFO] Build succeeded:
 echo   - %~dp0build\ApexNativeMC.exe
 echo   - %~dp0build\ApexPublisher.exe
-echo   - %~dp0build\ApexNativeMC_Setup_0.9.2.exe
+echo   - %~dp0build\ApexNativeMC_Setup_0.9.4.exe
 echo   - %~dp0build\launcher_tests.exe
 endlocal

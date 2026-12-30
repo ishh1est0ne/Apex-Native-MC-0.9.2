@@ -30,6 +30,7 @@ struct DetectedExternalPack {
 struct ExternalProfileSuggestion {
     std::string launcherName; // "TLauncher", "Prism Launcher", "Minecraft Launcher"
     std::string nickname;
+    std::string uuid; // normalized dashed UUID if found
 };
 
 struct ExternalJvmPreset {
@@ -58,6 +59,7 @@ std::vector<ExternalJvmPreset> ParseOfficialLauncherProfiles(const std::filesyst
 
 std::vector<ExternalProfileSuggestion> DetectExternalNicknames();
 std::vector<ExternalJvmPreset> DetectExternalJvmPresets();
+bool HasRiskyJvmArgs(std::string_view jvmArgs);
 
 std::vector<DetectedExternalPack> ScanExternalLaunchers();
 std::optional<DetectedExternalPack> InspectExternalFolder(const std::filesystem::path& folder);

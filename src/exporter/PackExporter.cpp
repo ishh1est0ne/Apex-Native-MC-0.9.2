@@ -47,6 +47,7 @@ std::vector<ServerModEntry> ScanInstanceModsForServer(const fs::path& instanceDi
 
         ServerModEntry mod;
         mod.filename = core::PathToUtf8(entry.path().filename());
+        if (core::ToLowerAscii(mod.filename) == "_apex_offline_lan.jar") continue;
         mod.fullPath = entry.path();
         mod.sizeBytes = entry.file_size(ec);
         mod.likelyClientOnly = IsLikelyClientOnlyMod(mod.filename);

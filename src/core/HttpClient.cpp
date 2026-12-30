@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <chrono>
 #include <fstream>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -13,7 +14,37 @@ namespace mcl::core::http {
 
 namespace {
 
-std::string FormatWinHttpError(DWORD err) {
+// Shared process-wide WinHTTP session for automatic Keep-Alive / HTTP/2 connection pooling
+HINTERNET GetSharedSession() {
+    static std::mutex s_mutex;
+    static HINTERNET s_session = nullptr;
+    std::lock_guard lock(s_mutex);
+    if (!s_session) {
+        s_session = WinHttpOpen(
+            L"MCLauncher-Native/1.0 (Windows NT 10.0; Win64; x64)",
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            WINHTTP_NO_PROXY_NAME,
+            WINHTTP_NO_PROXY_BYPASS,
+            0);
+        if (s_session) {
+            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+            WinHttpSetOption(s_session, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+#ifdef WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL
+#ifdef WINHTTP_PROTOCOL_FLAG_HTTP2
+            DWORD httpProtocol = WINHTTP_PROTOCOL_FLAG_HTTP2;
+            WinHttpSetOption(s_session, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &httpProtocol, sizeof(httpProtocol));
+#endif
+#endif
+#ifdef WINHTTP_OPTION_MAX_CONNS_PER_SERVER
+            DWORD maxConns = 8;
+            WinHttpSetOption(s_session, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConns, sizeof(maxConns));
+#endif
+        }
+    }
+    return s_session;
+}
+
+std::string FormatWinHttpError(DWORD err, const std::wstring& host = {}) {
     wchar_t* msg = nullptr;
     const DWORD flags = FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
                         FORMAT_MESSAGE_FROM_HMODULE | FORMAT_MESSAGE_IGNORE_INSERTS;
@@ -27,6 +58,9 @@ std::string FormatWinHttpError(DWORD err) {
         LocalFree(msg);
     } else {
         result = "WinHTTP error " + std::to_string(err);
+    }
+    if (!host.empty()) {
+        return WideToUtf8(host) + ": " + result + " (code " + std::to_string(err) + ")";
     }
     return result;
 }
@@ -93,30 +127,15 @@ HttpResult PerformRequest(const std::string& url,
         return res;
     }
 
-    ScopedWinHttp session(WinHttpOpen(
-        L"MCLauncher-Native/1.0 (Windows NT 10.0; Win64; x64)",
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-        WINHTTP_NO_PROXY_NAME,
-        WINHTTP_NO_PROXY_BYPASS,
-        0));
+    HINTERNET session = GetSharedSession();
     if (!session) {
-        res.error = FormatWinHttpError(GetLastError());
+        res.error = FormatWinHttpError(GetLastError(), parsed.host);
         return res;
     }
 
-    WinHttpSetTimeouts(
-        session.get(),
-        options.timeoutMs,
-        options.timeoutMs,
-        options.timeoutMs,
-        options.timeoutMs);
-
-    DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-    WinHttpSetOption(session.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-    ScopedWinHttp connect(WinHttpConnect(session.get(), parsed.host.c_str(), parsed.port, 0));
+    ScopedWinHttp connect(WinHttpConnect(session, parsed.host.c_str(), parsed.port, 0));
     if (!connect) {
-        res.error = FormatWinHttpError(GetLastError());
+        res.error = FormatWinHttpError(GetLastError(), parsed.host);
         return res;
     }
 
@@ -130,9 +149,16 @@ HttpResult PerformRequest(const std::string& url,
         WINHTTP_DEFAULT_ACCEPT_TYPES,
         reqFlags));
     if (!request) {
-        res.error = FormatWinHttpError(GetLastError());
+        res.error = FormatWinHttpError(GetLastError(), parsed.host);
         return res;
     }
+
+    WinHttpSetTimeouts(
+        request.get(),
+        options.timeoutMs,
+        options.timeoutMs,
+        options.timeoutMs,
+        options.timeoutMs);
 
     if (!options.authToken.empty()) {
         const std::wstring bearer = L"Authorization: Bearer " + Utf8ToWide(options.authToken) + L"\r\n";
@@ -145,12 +171,12 @@ HttpResult PerformRequest(const std::string& url,
 
     if (!WinHttpSendRequest(request.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
                             WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
-        res.error = FormatWinHttpError(GetLastError());
+        res.error = FormatWinHttpError(GetLastError(), parsed.host);
         return res;
     }
 
     if (!WinHttpReceiveResponse(request.get(), nullptr)) {
-        res.error = FormatWinHttpError(GetLastError());
+        res.error = FormatWinHttpError(GetLastError(), parsed.host);
         return res;
     }
 
@@ -212,7 +238,7 @@ HttpResult PerformRequest(const std::string& url,
                 std::error_code ec;
                 std::filesystem::remove(partPath, ec);
             }
-            res.error = FormatWinHttpError(GetLastError());
+            res.error = FormatWinHttpError(GetLastError(), parsed.host);
             return res;
         }
         if (available == 0) {
@@ -227,7 +253,7 @@ HttpResult PerformRequest(const std::string& url,
                 std::error_code ec;
                 std::filesystem::remove(partPath, ec);
             }
-            res.error = FormatWinHttpError(GetLastError());
+            res.error = FormatWinHttpError(GetLastError(), parsed.host);
             return res;
         }
         if (bytesRead == 0) {
@@ -287,7 +313,8 @@ HttpResult ExecuteWithRetry(const std::string& url,
             return lastRes;
         }
         if (i + 1 < attempts) {
-            for (int ms = 0; ms < 400 * (i + 1) && !st.stop_requested(); ms += 50) {
+            const int delayMs = std::min(8000, 500 * (1 << i));
+            for (int ms = 0; ms < delayMs && !st.stop_requested(); ms += 50) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
         }

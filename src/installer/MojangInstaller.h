@@ -61,4 +61,10 @@ InstallResult EnsureInstalled(const std::filesystem::path& sharedDir,
 InstallResult ResolveEffectiveVersionJson(const std::filesystem::path& sharedDir,
                                           const config::InstanceConfig& inst);
 
+void SyncOfflineLanHelperMod(const std::filesystem::path& sharedDir,
+                             const std::filesystem::path& instanceDir,
+                             const config::InstanceConfig& inst,
+                             bool enabled,
+                             std::stop_token st = {});
+
 } // namespace mcl::installer

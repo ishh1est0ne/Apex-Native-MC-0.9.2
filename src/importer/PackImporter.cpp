@@ -412,21 +412,25 @@ std::vector<ExternalProfileSuggestion> ParseTLauncherProfiles(const fs::path& js
         if (!dn.empty()) return dn;
         return core::Trim(acc.value("username", ""));
     };
+    auto extractUuid = [](const json& acc) -> std::string {
+        if (!acc.is_object()) return {};
+        return config::NormalizeUuidString(acc.value("uuid", ""));
+    };
 
     std::set<std::string> seenLower;
-    auto pushUnique = [&](const std::string& nick) {
+    auto pushUnique = [&](const std::string& nick, const std::string& uuid) {
         if (nick.empty()) return;
         const std::string k = core::ToLowerAscii(nick);
         if (seenLower.insert(k).second) {
-            out.push_back({"TLauncher", nick});
+            out.push_back({"TLauncher", nick, uuid});
         }
     };
 
     if (!selectedKey.empty() && accounts.contains(selectedKey)) {
-        pushUnique(extractNick(accounts[selectedKey]));
+        pushUnique(extractNick(accounts[selectedKey]), extractUuid(accounts[selectedKey]));
     }
     for (auto it = accounts.begin(); it != accounts.end(); ++it) {
-        pushUnique(extractNick(it.value()));
+        pushUnique(extractNick(it.value()), extractUuid(it.value()));
     }
     return out;
 }
@@ -453,23 +457,31 @@ std::vector<ExternalProfileSuggestion> ParsePrismAccounts(const fs::path& jsonPa
         }
         return {};
     };
+    auto extractUuid = [](const json& acc) -> std::string {
+        if (!acc.is_object()) return {};
+        if (acc.contains("profile") && acc["profile"].is_object()) {
+            const std::string id = config::NormalizeUuidString(acc["profile"].value("id", ""));
+            if (!id.empty()) return id;
+        }
+        return {};
+    };
 
     std::set<std::string> seenLower;
-    auto pushUnique = [&](const std::string& nick) {
+    auto pushUnique = [&](const std::string& nick, const std::string& uuid) {
         if (nick.empty()) return;
         const std::string k = core::ToLowerAscii(nick);
         if (seenLower.insert(k).second) {
-            out.push_back({"Prism Launcher", nick});
+            out.push_back({"Prism Launcher", nick, uuid});
         }
     };
 
     for (const auto& acc : j["accounts"]) {
         if (acc.is_object() && acc.value("active", false)) {
-            pushUnique(extractNick(acc));
+            pushUnique(extractNick(acc), extractUuid(acc));
         }
     }
     for (const auto& acc : j["accounts"]) {
-        pushUnique(extractNick(acc));
+        pushUnique(extractNick(acc), extractUuid(acc));
     }
     return out;
 }
@@ -531,10 +543,11 @@ std::vector<ExternalProfileSuggestion> ParseOfficialLauncherAccounts(const fs::p
         if (!acc.is_object()) continue;
         if (acc.contains("minecraftProfile") && acc["minecraftProfile"].is_object()) {
             const std::string name = core::Trim(acc["minecraftProfile"].value("name", ""));
+            const std::string uuid = config::NormalizeUuidString(acc["minecraftProfile"].value("id", ""));
             if (!name.empty()) {
                 const std::string k = core::ToLowerAscii(name);
                 if (seenLower.insert(k).second) {
-                    out.push_back({"Minecraft Launcher", name});
+                    out.push_back({"Minecraft Launcher", name, uuid});
                 }
             }
         }
@@ -590,7 +603,7 @@ std::vector<ExternalProfileSuggestion> DetectExternalNicknames() {
         if (fs::is_regular_file(tlProps, ec)) {
             std::string nick;
             (void)ParseTLauncherProperties(tlProps, &nick);
-            if (!nick.empty()) add({{"TLauncher", nick}});
+            if (!nick.empty()) add({{"TLauncher", nick, ""}});
         }
 
         const fs::path prismAcc = ad / "PrismLauncher" / "accounts.json";
@@ -606,6 +619,13 @@ std::vector<ExternalProfileSuggestion> DetectExternalNicknames() {
     }
 
     return results;
+}
+
+bool HasRiskyJvmArgs(std::string_view jvmArgs) {
+    const std::string lower = core::ToLowerAscii(jvmArgs);
+    return (lower.find("usezgc") != std::string::npos &&
+            lower.find("alwayspretouch") != std::string::npos) ||
+           lower.find("usezgc") != std::string::npos;
 }
 
 std::vector<ExternalJvmPreset> DetectExternalJvmPresets() {

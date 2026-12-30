@@ -57,6 +57,7 @@ struct InstanceConfig {
 
 struct LauncherConfig {
     std::string playerName = "Player";
+    std::string customUuid; // optional custom/TLauncher UUID (empty = offline MD5 UUID)
     std::string javaPath;
     int defaultRamMb = 4096;
     std::string defaultJvmArgs = "-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions";
@@ -64,6 +65,7 @@ struct LauncherConfig {
     std::string language = "ru";
     bool discordRpcEnabled = true;
     bool minimizeToTrayOnLaunch = true;
+    bool offlineLanEnabled = true;
     std::string updateManifestUrl;
     std::string selectedInstanceId;
     std::vector<InstanceConfig> instances;
@@ -75,6 +77,9 @@ struct LauncherConfig {
     std::string EffectiveJavaPath(const InstanceConfig& inst) const;
     std::string EffectiveJvmArgs(const InstanceConfig& inst) const;
 };
+
+bool IsValidUuidString(std::string_view s);
+std::string NormalizeUuidString(std::string_view s);
 
 LauncherConfig LoadConfig(const std::filesystem::path& path);
 bool SaveConfig(const std::filesystem::path& path, const LauncherConfig& cfg);

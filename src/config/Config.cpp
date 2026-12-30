@@ -178,6 +178,38 @@ void WritePreferredLanguage(const std::string& langCode) {
     }
 }
 
+bool IsValidUuidString(std::string_view s) {
+    const std::string t = core::Trim(s);
+    if (t.size() == 32) {
+        return std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+    }
+    if (t.size() == 36) {
+        for (size_t i = 0; i < 36; ++i) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (t[i] != '-') return false;
+            } else if (!std::isxdigit(static_cast<unsigned char>(t[i]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string NormalizeUuidString(std::string_view s) {
+    if (!IsValidUuidString(s)) return {};
+    std::string hex;
+    hex.reserve(32);
+    for (unsigned char c : core::Trim(s)) {
+        if (c != '-') {
+            hex.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    if (hex.size() != 32) return {};
+    return hex.substr(0, 8) + "-" + hex.substr(8, 4) + "-" + hex.substr(12, 4) + "-" +
+           hex.substr(16, 4) + "-" + hex.substr(20, 12);
+}
+
 LauncherConfig LoadConfig(const fs::path& path) {
     LauncherConfig cfg;
     cfg.language = ReadPreferredLanguage();
@@ -194,6 +226,7 @@ LauncherConfig LoadConfig(const fs::path& path) {
         json j;
         file >> j;
         cfg.playerName = j.value("player_name", "Player");
+        cfg.customUuid = NormalizeUuidString(j.value("custom_uuid", ""));
         cfg.javaPath = j.value("java_path", "");
         cfg.defaultRamMb = std::clamp(j.value("default_ram_mb", 4096), 512, 65536);
         cfg.defaultJvmArgs = j.value("default_jvm_args", cfg.defaultJvmArgs);
@@ -211,6 +244,7 @@ LauncherConfig LoadConfig(const fs::path& path) {
 
         cfg.discordRpcEnabled = j.value("discord_rpc_enabled", true);
         cfg.minimizeToTrayOnLaunch = j.value("minimize_to_tray_on_launch", true);
+        cfg.offlineLanEnabled = j.value("offline_lan_enabled", true);
         if (j.contains("language") && j["language"].is_string()) {
             cfg.language = (core::ToLowerAscii(j["language"].get<std::string>()) == "en") ? "en" : "ru";
         } else {
@@ -252,6 +286,7 @@ bool SaveConfig(const fs::path& path, const LauncherConfig& cfg) {
 
         json j;
         j["player_name"] = cfg.playerName;
+        j["custom_uuid"] = NormalizeUuidString(cfg.customUuid);
         j["java_path"] = cfg.javaPath;
         j["default_ram_mb"] = cfg.defaultRamMb;
         j["default_jvm_args"] = cfg.defaultJvmArgs;
@@ -259,6 +294,7 @@ bool SaveConfig(const fs::path& path, const LauncherConfig& cfg) {
         j["language"] = cfg.language;
         j["discord_rpc_enabled"] = cfg.discordRpcEnabled;
         j["minimize_to_tray_on_launch"] = cfg.minimizeToTrayOnLaunch;
+        j["offline_lan_enabled"] = cfg.offlineLanEnabled;
         j["update_manifest_url"] = cfg.updateManifestUrl;
         j["selected_instance_id"] = cfg.selectedInstanceId;
         j["instances"] = json::array();

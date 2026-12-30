@@ -11,7 +11,7 @@ namespace mcl::core::http {
 struct HttpOptions {
     std::string authToken;
     int timeoutMs = 30000;
-    int maxRetries = 2;
+    int maxRetries = 5;
 };
 
 struct HttpResult {

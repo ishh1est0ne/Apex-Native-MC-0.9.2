@@ -7,6 +7,7 @@
 #include "importer/PackImporter.h"
 #include "installer/MojangInstaller.h"
 #include "launcher/GameLauncher.h"
+#include "net/PackShareServer.h"
 #include "stats/CrashAnalyzer.h"
 #include "stats/StatsTracker.h"
 #include "sync/SyncManager.h"
@@ -62,7 +63,8 @@ private:
         UpdateAvailable,
         CrashReport,
         NetworkGuide,
-        UninstallSelf
+        UninstallSelf,
+        OfflineLaunchPrompt
     };
 
     void LoadFonts();
@@ -90,6 +92,9 @@ private:
     void RenderModalCrashReport(const ThemeConfig& t, float alpha, float yOffset);
     void RenderModalNetworkGuide(const ThemeConfig& t, float alpha, float yOffset);
     void RenderModalUninstallSelf(const ThemeConfig& t, float alpha, float yOffset);
+    void RenderModalOfflineLaunchPrompt(const ThemeConfig& t, float alpha, float yOffset);
+
+    void RefreshDetectedAdapters();
 
     void RenderLanguageSwitchPills(const ThemeConfig& t, const char* idPrefix);
     void SetLanguageAndRefresh(const std::string& langCode, bool saveNow);
@@ -101,7 +106,7 @@ private:
     void SelectInstance(const std::string& id);
     void RefreshSelectedInstanceData();
     void TriggerNetworkStatusCheck(const config::InstanceConfig& inst);
-    void TriggerLaunchSelected();
+    void TriggerLaunchSelected(bool skipNetworkSync = false);
     void FetchVersionsAsync();
     void FetchNeoForgeVersionsAsync(const std::string& mcVersion);
     void ScanExternalPacksAsync();
@@ -213,11 +218,14 @@ private:
     char editTokenBuf_[256]{};
 
     // Add Network inputs
+    int netUiMode_ = 0; // 0 = Easy, 1 = Advanced
+    char easyNetInputBuf_[256]{};
     char netUrlBuf_[512]{};
     char netTokenBuf_[256]{};
     std::optional<sync::PackManifest> previewManifest_;
     std::string netPreviewError_;
     bool netChecking_ = false;
+    std::string offlinePromptError_;
 
     // Import External Pack inputs
     std::vector<importer::DetectedExternalPack> detectedExternal_;
@@ -227,7 +235,8 @@ private:
     bool importIncludeJvmArgs_ = true;
     bool scanningExternal_ = false;
 
-    // Export inputs
+    // Export / Built-in Easy Share inputs
+    int exportUiMode_ = 0; // 0 = Easy, 1 = Advanced
     int exportMode_ = 0;
     char exportOutDirBuf_[512]{};
     char exportBaseUrlBuf_[512]{};
@@ -239,9 +248,16 @@ private:
     int exportServerMaxRamGb_ = 6;
     bool exportServerAikar_ = true;
     std::vector<exporter::ServerModEntry> exportServerMods_;
+    net::PackShareServer shareServer_;
+    std::vector<net::NetworkAdapterInfo> detectedAdapters_;
+    int selectedAdapterIdx_ = 0;
+    char easyShareIpBuf_[64]{};
+    int easySharePort_ = 8080;
+    char easyShareTokenBuf_[128]{};
 
     // Settings / Onboarding inputs
     char playerNameBuf_[64]{};
+    char customUuidBuf_[64]{};
     char javaPathBuf_[512]{};
     char jvmArgsBuf_[512]{};
     char updateUrlBuf_[512]{};

@@ -1,11 +1,13 @@
 #include "config/Config.h"
 #include "core/Crypto.h"
 #include "core/Encoding.h"
+#include "core/HttpClient.h"
 #include "discord/DiscordRPC.h"
 #include "exporter/PackExporter.h"
 #include "i18n/I18n.h"
 #include "importer/PackImporter.h"
 #include "launcher/GameLauncher.h"
+#include "net/PackShareServer.h"
 #include "stats/CrashAnalyzer.h"
 #include "stats/StatsTracker.h"
 #include "sync/SyncManager.h"
@@ -511,6 +513,79 @@ static void TestJavaPriorityAndLocalization() {
     CHECK(std::string(mcl::i18n::Tr("Играть", "Play")) == "Играть");
 }
 
+static void TestEasyShareAnd094Helpers() {
+    // NormalizeManifestUrl
+    CHECK(mcl::sync::NormalizeManifestUrl("100.121.112.61") == "http://100.121.112.61:8080/pack/manifest.json");
+    CHECK(mcl::sync::NormalizeManifestUrl("192.168.1.5:9090") == "http://192.168.1.5:9090/pack/manifest.json");
+    CHECK(mcl::sync::NormalizeManifestUrl("http://100.64.0.1:8080/pack/") == "http://100.64.0.1:8080/pack/manifest.json");
+    CHECK(mcl::sync::NormalizeManifestUrl("http://example.com/custom.json") == "http://example.com/custom.json");
+
+    // UUID validation / normalization
+    CHECK(mcl::config::IsValidUuidString("2b118053-831d-49c1-998b-6de23004ae60"));
+    CHECK(mcl::config::IsValidUuidString("2B118053831D49C1998B6DE23004AE60"));
+    CHECK(!mcl::config::IsValidUuidString("not-a-uuid"));
+    CHECK(mcl::config::NormalizeUuidString("2B118053831D49C1998B6DE23004AE60") == "2b118053-831d-49c1-998b-6de23004ae60");
+
+    // Risky JVM args detection
+    CHECK(mcl::importer::HasRiskyJvmArgs("-XX:+UseZGC -XX:+AlwaysPreTouch"));
+    CHECK(mcl::importer::HasRiskyJvmArgs("-XX:+UseZGC"));
+    CHECK(!mcl::importer::HasRiskyJvmArgs("-XX:+UseG1GC -XX:+UnlockExperimentalVMOptions"));
+
+    // DetectNetworkAdapters should never crash
+    const auto adapters = mcl::net::DetectNetworkAdapters();
+    (void)adapters;
+
+    // PackShareServer ephemeral port test (manifest alias, percent encoding, auth, traversal)
+    const fs::path base = fs::temp_directory_path() / "mcl_test_share_094";
+    fs::remove_all(base);
+    WriteTextFile(base / "manifest.json", R"({"name":"TestPack"})");
+    WriteTextFile(base / "resourcepacks" / "My Pack.zip", "ZIPDATA");
+
+    mcl::net::PackShareServer srv;
+    std::string srvErr;
+    CHECK(srv.Start(base, 0, "secret123", srvErr));
+    const int port = srv.ActivePort();
+    CHECK(port > 0);
+    const std::string host = "http://127.0.0.1:" + std::to_string(port);
+
+    // Unauthorized without token
+    const auto unauth = mcl::core::http::GetString(host + "/pack/manifest.json", {"", 5000, 1});
+    CHECK(!unauth.ok && unauth.statusCode == 401);
+
+    // /pack/manifest.json alias with Bearer token
+    const auto packAlias = mcl::core::http::GetString(host + "/pack/manifest.json", {"secret123", 5000, 1});
+    CHECK(packAlias.ok && packAlias.body.find("TestPack") != std::string::npos);
+
+    // Direct /manifest.json
+    const auto direct = mcl::core::http::GetString(host + "/manifest.json", {"secret123", 5000, 1});
+    CHECK(direct.ok && direct.body.find("TestPack") != std::string::npos);
+
+    // Percent-encoded filename
+    const auto pct = mcl::core::http::GetString(host + "/pack/resourcepacks/My%20Pack.zip", {"secret123", 5000, 1});
+    CHECK(pct.ok && pct.body == "ZIPDATA");
+
+    // Path traversal blocked
+    const auto trav = mcl::core::http::GetString(host + "/pack/..%2Fsecret.txt", {"secret123", 5000, 1});
+    CHECK(!trav.ok && (trav.statusCode == 403 || trav.statusCode == 404));
+
+    srv.Stop();
+    fs::remove_all(base);
+
+    // Config round-trip for customUuid & offlineLanEnabled
+    const fs::path cfgPath = fs::temp_directory_path() / "mcl_test_cfg_094.json";
+    mcl::config::LauncherConfig cfg;
+    cfg.customUuid = "2b118053-831d-49c1-998b-6de23004ae60";
+    cfg.offlineLanEnabled = false;
+    CHECK(mcl::config::SaveConfig(cfgPath, cfg));
+    const auto loaded = mcl::config::LoadConfig(cfgPath);
+    CHECK(loaded.customUuid == "2b118053-831d-49c1-998b-6de23004ae60");
+    CHECK(!loaded.offlineLanEnabled);
+    fs::remove(cfgPath);
+
+    // Protected path for auto-managed offline LAN mod
+    CHECK(mcl::sync::IsProtectedPath("mods/_apex_offline_lan.jar"));
+}
+
 int main() {
     const std::string savedLang = mcl::config::ReadPreferredLanguage();
 
@@ -524,11 +599,12 @@ int main() {
     TestExternalProfilesAndJvm();
     TestJavaSelectionAndNeoForgeClasspath();
     TestJavaPriorityAndLocalization();
+    TestEasyShareAnd094Helpers();
 
     mcl::config::WritePreferredLanguage(savedLang);
 
     if (g_failures == 0) {
-        std::cout << "ALL APEX NATIVE MC 0.9.2 TESTS PASSED\n";
+        std::cout << "ALL APEX NATIVE MC 0.9.4 TESTS PASSED\n";
         return 0;
     }
     std::cerr << "TESTS FAILED: " << g_failures << "\n";

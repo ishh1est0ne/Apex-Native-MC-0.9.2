@@ -29,6 +29,95 @@ void CopyToBuf(char* dst, size_t dstSize, const std::string& src) {
     std::snprintf(dst, dstSize, "%s", src.c_str());
 }
 
+std::string FitTextWithEllipsis(ImFont* font, const std::string& text, float maxWidth) {
+    if (!font || maxWidth <= 4.0f || text.empty()) return text;
+    if (font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, text.c_str()).x <= maxWidth) {
+        return text;
+    }
+    // Trim by UTF-8 code points until "prefix..." fits within maxWidth
+    std::vector<size_t> boundaries;
+    for (size_t i = 0; i < text.size();) {
+        boundaries.push_back(i);
+        const unsigned char c = static_cast<unsigned char>(text[i]);
+        if ((c & 0x80) == 0) i += 1;
+        else if ((c & 0xE0) == 0xC0) i += 2;
+        else if ((c & 0xF0) == 0xE0) i += 3;
+        else i += 4;
+    }
+    while (!boundaries.empty()) {
+        const size_t cut = boundaries.back();
+        boundaries.pop_back();
+        const std::string candidate = text.substr(0, cut) + "…";
+        if (font->CalcTextSizeA(font->FontSize, FLT_MAX, 0.0f, candidate.c_str()).x <= maxWidth) {
+            return candidate;
+        }
+    }
+    return "…";
+}
+
+size_t CountInstalledMods(const fs::path& instDir) {
+    std::error_code ec;
+    const fs::path modsDir = instDir / "mods";
+    if (!fs::is_directory(modsDir, ec)) return 0;
+    size_t count = 0;
+    for (const auto& entry : fs::directory_iterator(modsDir, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string ext = core::ToLowerAscii(core::PathToUtf8(entry.path().extension()));
+        if (ext == ".jar") ++count;
+    }
+    return count;
+}
+
+bool UrlHostLooksPrivateWithoutPort(const std::string& rawUrl) {
+    std::string s = core::Trim(rawUrl);
+    if (s.empty()) return false;
+    const auto schemePos = s.find("://");
+    if (schemePos != std::string::npos) {
+        s = s.substr(schemePos + 3);
+    }
+    const auto slashPos = s.find('/');
+    const std::string authority = (slashPos == std::string::npos) ? s : s.substr(0, slashPos);
+    if (authority.empty() || authority.find(':') != std::string::npos) return false;
+    auto startsWith = [&](const char* prefix) {
+        return authority.rfind(prefix, 0) == 0;
+    };
+    if (startsWith("100.") || startsWith("192.168.") || startsWith("10.") || startsWith("26.")) {
+        return true;
+    }
+    if (startsWith("172.")) {
+        const size_t dot2 = authority.find('.', 4);
+        if (dot2 != std::string::npos) {
+            const int second = std::atoi(authority.substr(4, dot2 - 4).c_str());
+            if (second >= 16 && second <= 31) return true;
+        }
+    }
+    return false;
+}
+
+void CopyTextToClipboard(const std::string& text) {
+    ImGui::SetClipboardText(text.c_str());
+}
+
+bool DrawSegmentedTab(ImDrawList* dl, ImFont* font, const char* id, const char* label,
+                      const ImVec2& min, const ImVec2& max, bool active, const ThemeConfig& t) {
+    ImGui::SetCursorScreenPos(min);
+    const bool pressed = ImGui::InvisibleButton(id, ImVec2(max.x - min.x, max.y - min.y));
+    const bool hovered = ImGui::IsItemHovered();
+    const float r = std::min(8.0f, t.frameRounding);
+    if (active) {
+        dl->AddRectFilled(min, max, ToCol32(t.accentPrimary, t.isDark ? 0.28f : 0.16f), r);
+        dl->AddRect(min, max, ToCol32(t.accentPrimary, 0.85f), r, ImDrawFlags_None, 1.2f);
+    } else if (hovered) {
+        dl->AddRectFilled(min, max, ToCol32(t.accentPrimary, 0.08f), r);
+    }
+    const ImVec2 ts = font->CalcTextSizeA(font->FontSize, max.x - min.x - 10.0f, 0.0f, label);
+    dl->AddText(font, font->FontSize,
+                ImVec2(std::round(min.x + (max.x - min.x - ts.x) * 0.5f),
+                       std::round(min.y + (max.y - min.y - ts.y) * 0.5f - 0.5f)),
+                ToCol32(active ? t.textAccent : t.textSecondary), label);
+    return pressed;
+}
+
 std::string StatusLabel(config::SyncStatus st, bool isRunning, bool isLocal) {
     if (isRunning) return i18n::Tr("Запущена", "Running");
     if (isLocal) return i18n::Tr("Готова к запуску", "Ready to play");
@@ -156,6 +245,7 @@ void LauncherUI::Initialize() {
 
     CopyToBuf(bottomNickBuf_, sizeof(bottomNickBuf_), config_.playerName);
     CopyToBuf(playerNameBuf_, sizeof(playerNameBuf_), config_.playerName);
+    CopyToBuf(customUuidBuf_, sizeof(customUuidBuf_), config_.customUuid);
     CopyToBuf(javaPathBuf_, sizeof(javaPathBuf_), config_.javaPath);
     CopyToBuf(jvmArgsBuf_, sizeof(jvmArgsBuf_), config_.defaultJvmArgs);
     CopyToBuf(updateUrlBuf_, sizeof(updateUrlBuf_),
@@ -192,6 +282,7 @@ void LauncherUI::Shutdown() {
     bgThreads_.clear();
 
     discord_.Shutdown();
+    shareServer_.Stop();
     metaTasks_.WaitAndShutdown();
     tasks_.WaitAndShutdown();
     gameLauncher_.WaitAndShutdown();
@@ -598,7 +689,20 @@ void LauncherUI::CheckForUpdatesAsync(bool manualNotify) {
     });
 }
 
-void LauncherUI::TriggerLaunchSelected() {
+void LauncherUI::RefreshDetectedAdapters() {
+    detectedAdapters_ = net::DetectNetworkAdapters();
+    if (!detectedAdapters_.empty()) {
+        if (selectedAdapterIdx_ < 0 || selectedAdapterIdx_ >= static_cast<int>(detectedAdapters_.size())) {
+            selectedAdapterIdx_ = 0;
+        }
+        CopyToBuf(easyShareIpBuf_, sizeof(easyShareIpBuf_), detectedAdapters_[selectedAdapterIdx_].ip);
+    } else {
+        selectedAdapterIdx_ = -1;
+        CopyToBuf(easyShareIpBuf_, sizeof(easyShareIpBuf_), "127.0.0.1");
+    }
+}
+
+void LauncherUI::TriggerLaunchSelected(bool skipNetworkSync) {
     auto* instPtr = GetSelectedInstance();
     if (!instPtr || tasks_.IsBusy() || gameLauncher_.IsGameRunning()) return;
 
@@ -620,20 +724,27 @@ void LauncherUI::TriggerLaunchSelected() {
         ShowToast(i18n::Tr("Автовыбор Java", "Auto-selected Java"), std::string(i18n::Tr("Для Minecraft ", "Picked a compatible Java runtime for Minecraft ")) + instCopy.mcVersion + i18n::Tr(" выбрана подходящая Java.", "."));
     }
 
-    if (instCopy.kind == config::InstanceKind::Network) {
+    if (instCopy.kind == config::InstanceKind::Network && !skipNetworkSync) {
         syncStatuses_[instCopy.id] = config::SyncStatus::Syncing;
     }
 
-    tasks_.StartTask(std::string(i18n::Tr("Подготовка ", "Preparing ")) + instCopy.name, [this, cfgCopy, instCopy, sharedDir, instDir, javaPath](core::TaskManager& tm, std::stop_token st) {
+    tasks_.StartTask(std::string(i18n::Tr("Подготовка ", "Preparing ")) + instCopy.name, [this, cfgCopy, instCopy, sharedDir, instDir, javaPath, skipNetworkSync](core::TaskManager& tm, std::stop_token st) {
         config::InstanceConfig updatedInst = instCopy;
+        const bool doSync = (instCopy.kind == config::InstanceKind::Network && !instCopy.manifestUrl.empty() && !skipNetworkSync);
 
-        if (instCopy.kind == config::InstanceKind::Network && !instCopy.manifestUrl.empty()) {
+        if (doSync) {
             tm.SetProgress(0.02f, i18n::Tr("Проверка файлов сборки...", "Checking modpack files..."));
             const auto fetched = sync::FetchManifest(instCopy.manifestUrl, instCopy.authToken, st);
             if (!fetched.ok) {
-                tm.PostUiEvent([this, id = instCopy.id, err = fetched.error]() {
+                const bool hasLocalMods = (CountInstalledMods(instDir) > 0);
+                tm.PostUiEvent([this, id = instCopy.id, err = fetched.error, hasLocalMods]() {
                     syncStatuses_[id] = config::SyncStatus::Error;
-                    ShowToast(i18n::Tr("Ошибка манифеста", "Manifest error"), err, true);
+                    if (hasLocalMods) {
+                        offlinePromptError_ = err;
+                        activeModal_ = ActiveModal::OfflineLaunchPrompt;
+                    } else {
+                        ShowToast(i18n::Tr("Ошибка манифеста", "Manifest error"), err, true);
+                    }
                 });
                 return;
             }
@@ -671,7 +782,7 @@ void LauncherUI::TriggerLaunchSelected() {
 
         if (st.stop_requested()) return;
 
-        const float baseP = (instCopy.kind == config::InstanceKind::Network) ? 0.35f : 0.0f;
+        const float baseP = doSync ? 0.35f : 0.0f;
         const float spanP = 1.0f - baseP;
         config::LauncherConfig launchCfg = cfgCopy;
         std::string effectiveJavaPath = javaPath;
@@ -709,6 +820,10 @@ void LauncherUI::TriggerLaunchSelected() {
             });
             return;
         }
+        if (st.stop_requested()) return;
+
+        // Auto-manage optional Offline-LAN helper mod (LAN Server Properties) for NeoForge 1.21.1
+        installer::SyncOfflineLanHelperMod(sharedDir, instDir, updatedInst, launchCfg.offlineLanEnabled, st);
         if (st.stop_requested()) return;
 
         tm.SetProgress(1.0f, i18n::Tr("Запуск игры...", "Launching game..."));
@@ -1222,7 +1337,7 @@ void LauncherUI::RenderThemePickerGrid(const ThemeConfig& active, float availW) 
             DrawGradientRect(dl, ImVec2(pMin.x + 10, pMin.y + 12), ImVec2(pMin.x + 16, pMax.y - 12),
                              item.accentPrimary, item.accentSecondary, 3.0f);
 
-            const std::string nm = core::TruncateUtf8(item.name, 18);
+            const std::string nm = FitTextWithEllipsis(fontRegular_, item.name, cardW - 30.0f);
             dl->AddText(fontRegular_, fontRegular_->FontSize, ImVec2(pMin.x + 24, pMin.y + 10),
                         ToCol32(item.textPrimary), nm.c_str());
             dl->AddText(fontSmall_, fontSmall_->FontSize, ImVec2(pMin.x + 24, pMin.y + 30),
@@ -1310,8 +1425,10 @@ void LauncherUI::RenderSidebar(const ThemeConfig& t, float width, float height) 
     }
 
     // Transparent instance list with inner horizontal margin so rounded corners & glow NEVER clip!
+    const bool shareRunning = shareServer_.IsRunning();
+    const float shareChipH = shareRunning ? 32.0f : 0.0f;
     const float listTop = 102.0f;
-    const float footerReserved = 198.0f;
+    const float footerReserved = 198.0f + shareChipH;
     const float listHeight = std::max(80.0f, height - listTop - footerReserved);
     ImGui::SetCursorPos(ImVec2(6, listTop));
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
@@ -1413,6 +1530,32 @@ void LauncherUI::RenderSidebar(const ThemeConfig& t, float width, float height) 
     ImGui::PopStyleColor();
 
     const float btnW = width - 28.0f;
+    if (shareRunning) {
+        const float chipY = height - 222.0f;
+        ImGui::SetCursorPos(ImVec2(14, chipY));
+        const ImVec2 cMin = ImGui::GetCursorScreenPos();
+        const ImVec2 cMax(cMin.x + btnW, cMin.y + 28.0f);
+        const bool chipClicked = ImGui::InvisibleButton("##share_status_chip", ImVec2(btnW, 28.0f));
+        const bool chipHov = ImGui::IsItemHovered();
+        dl->AddRectFilled(cMin, cMax, ToCol32(t.statusReady, chipHov ? 0.28f : 0.16f), 8.0f);
+        dl->AddRect(cMin, cMax, ToCol32(t.statusReady, 0.72f), 8.0f, ImDrawFlags_None, 1.0f);
+        dl->AddCircleFilled(ImVec2(cMin.x + 12.0f, cMin.y + 14.0f), 4.0f, ToCol32(t.statusReady), 12);
+        char chipBuf[96];
+        const auto sStats = shareServer_.GetStats();
+        std::snprintf(chipBuf, sizeof(chipBuf),
+                      i18n::IsEn() ? "Sharing :%d  (%zu)" : "Раздача :%d  (%zu)",
+                      sStats.port, sStats.activeClients);
+        dl->AddText(fontSmall_, fontSmall_->FontSize, ImVec2(cMin.x + 22.0f, cMin.y + 7.0f),
+                    ToCol32(sideText), chipBuf);
+        if (chipHov) {
+            ShowStyledTooltip(t, fontSmall_, i18n::Tr("Открыть управление раздачей", "Open pack sharing controls"));
+        }
+        if (chipClicked) {
+            exportUiMode_ = 0;
+            RefreshDetectedAdapters();
+            activeModal_ = ActiveModal::ExportPack;
+        }
+    }
     float curY = height - 186.0f;
 
     auto sideBtn = [&](const char* id, const char* label,
@@ -1450,6 +1593,8 @@ void LauncherUI::RenderSidebar(const ThemeConfig& t, float width, float height) 
     }
     curY += 44.0f;
     if (sideBtn("##btn_add_net", i18n::Tr("Сетевая сборка", "Network pack"), DrawIconGlobe, true, curY)) {
+        netUiMode_ = 0;
+        easyNetInputBuf_[0] = '\0';
         netUrlBuf_[0] = '\0';
         netTokenBuf_[0] = '\0';
         previewManifest_.reset();
@@ -1467,6 +1612,7 @@ void LauncherUI::RenderSidebar(const ThemeConfig& t, float width, float height) 
                 ToCol32(t.border, 0.65f), 1.0f);
     if (sideBtn("##btn_settings", i18n::Tr("Настройки", "Settings"), DrawIconSettings, false, curY + 2)) {
         CopyToBuf(playerNameBuf_, sizeof(playerNameBuf_), config_.playerName);
+        CopyToBuf(customUuidBuf_, sizeof(customUuidBuf_), config_.customUuid);
         CopyToBuf(javaPathBuf_, sizeof(javaPathBuf_), config_.javaPath);
         CopyToBuf(jvmArgsBuf_, sizeof(jvmArgsBuf_), config_.defaultJvmArgs);
         CopyToBuf(updateUrlBuf_, sizeof(updateUrlBuf_), config_.updateManifestUrl);
@@ -1519,6 +1665,8 @@ void LauncherUI::RenderMainWorkspace(const ThemeConfig& t, float x, float width,
         }
         ImGui::SameLine(0, 11);
         if (ThemedActionButton(dl, fontRegular_, "##w_net", i18n::Tr("Сетевая сборка", "Network pack"), ImVec2(162, 40), t, DrawIconGlobe)) {
+            netUiMode_ = 0;
+            easyNetInputBuf_[0] = '\0';
             netUrlBuf_[0] = '\0';
             netTokenBuf_[0] = '\0';
             previewManifest_.reset();
@@ -1575,12 +1723,14 @@ void LauncherUI::RenderMainWorkspace(const ThemeConfig& t, float x, float width,
         }
         ImGui::SameLine(0, 8);
         if (ImGui::Button(i18n::Tr("Выложить сборку", "Export pack"), ImVec2(exportW, delSz))) {
+            exportUiMode_ = 0;
             exportMode_ = 0;
             exportOutDirBuf_[0] = '\0';
             exportBaseUrlBuf_[0] = '\0';
             CopyToBuf(exportPackVerBuf_, sizeof(exportPackVerBuf_),
                       inst->packVersion.empty() ? "1.0.0" : inst->packVersion);
             exportServerMods_ = exporter::ScanInstanceModsForServer(config::GetInstanceDir(rootDir_, *inst));
+            RefreshDetectedAdapters();
             activeModal_ = ActiveModal::ExportPack;
         }
         ImGui::SameLine(0, 8);
@@ -2068,8 +2218,9 @@ void LauncherUI::RenderModals(const ThemeConfig& t) {
         case ActiveModal::ConfirmDelete:   RenderModalConfirmDelete(t, eased, yOffset); break;
         case ActiveModal::UpdateAvailable: RenderModalUpdateAvailable(t, eased, yOffset); break;
         case ActiveModal::CrashReport:     RenderModalCrashReport(t, eased, yOffset); break;
-        case ActiveModal::NetworkGuide:    RenderModalNetworkGuide(t, eased, yOffset); break;
-        case ActiveModal::UninstallSelf:   RenderModalUninstallSelf(t, eased, yOffset); break;
+        case ActiveModal::NetworkGuide:        RenderModalNetworkGuide(t, eased, yOffset); break;
+        case ActiveModal::UninstallSelf:       RenderModalUninstallSelf(t, eased, yOffset); break;
+        case ActiveModal::OfflineLaunchPrompt: RenderModalOfflineLaunchPrompt(t, eased, yOffset); break;
         default: break;
     }
 }
@@ -2363,8 +2514,8 @@ void LauncherUI::RenderModalEditInstance(const ThemeConfig& t, float alpha, floa
 
 void LauncherUI::RenderModalAddNetwork(const ThemeConfig& t, float alpha, float yOffset) {
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
-    constexpr float W = 560.0f;
-    constexpr float H = 468.0f;
+    constexpr float W = 580.0f;
+    constexpr float H = 500.0f;
     ImGui::SetNextWindowPos(ImVec2((disp.x - W) * 0.5f, (disp.y - H) * 0.5f + yOffset));
     ImGui::SetNextWindowSize(ImVec2(W, H));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
@@ -2372,48 +2523,109 @@ void LauncherUI::RenderModalAddNetwork(const ThemeConfig& t, float alpha, float 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(t.cardBg.x, t.cardBg.y, t.cardBg.z, 1.0f));
     ImGui::Begin("##ModalNet", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 
-    ImGui::GetWindowDrawList()->AddRect(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + W, ImGui::GetWindowPos().y + H),
-                                        ToCol32(t.borderAccent), t.childRounding, ImDrawFlags_None, 1.5f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    dl->AddRect(wp, ImVec2(wp.x + W, wp.y + H), ToCol32(t.borderAccent), t.childRounding, ImDrawFlags_None, 1.5f);
     ImGui::PushFont(fontBold_);
     ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Добавить сетевую сборку", "Add Network Modpack"));
     ImGui::PopFont();
     ImGui::Separator();
 
+    // Easy / Advanced segmented switcher
+    {
+        ImGui::Spacing();
+        const ImVec2 segPos = ImGui::GetCursorScreenPos();
+        const float segW = W - 48.0f;
+        const float halfW = (segW - 8.0f) * 0.5f;
+        dl->AddRectFilled(segPos, ImVec2(segPos.x + segW, segPos.y + 34.0f), ToCol32(t.frameBg, 0.55f), 8.0f);
+        if (DrawSegmentedTab(dl, fontRegular_, "##net_tab_easy",
+                             i18n::Tr("Простой (IP или ссылка)", "Easy (IP or URL)"),
+                             ImVec2(segPos.x + 2, segPos.y + 2),
+                             ImVec2(segPos.x + halfW + 2, segPos.y + 32.0f),
+                             netUiMode_ == 0, t)) {
+            netUiMode_ = 0;
+            netPreviewError_.clear();
+        }
+        if (DrawSegmentedTab(dl, fontRegular_, "##net_tab_adv",
+                             i18n::Tr("Расширенный (URL манифеста)", "Advanced (Manifest URL)"),
+                             ImVec2(segPos.x + halfW + 6, segPos.y + 2),
+                             ImVec2(segPos.x + segW - 2, segPos.y + 32.0f),
+                             netUiMode_ == 1, t)) {
+            netUiMode_ = 1;
+            netPreviewError_.clear();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(segPos.x, segPos.y + 42.0f));
+    }
+
+    const std::string effectiveRaw = (netUiMode_ == 0) ? core::Trim(easyNetInputBuf_) : core::Trim(netUrlBuf_);
+    const std::string effectiveUrl = (netUiMode_ == 0) ? sync::NormalizeManifestUrl(effectiveRaw) : effectiveRaw;
+
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##net_body", ImVec2(-1, H - 122.0f), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::Spacing();
-    ImGui::TextUnformatted(i18n::Tr("Адрес manifest.json:", "manifest.json URL:"));
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputTextWithHint("##nurl", "http://100.64.0.10:8080/pack/manifest.json", netUrlBuf_, sizeof(netUrlBuf_));
-    ImGui::Spacing();
-    ImGui::TextUnformatted(i18n::Tr("Пароль или токен доступа:", "Password or access token:"));
-    ImGui::SetNextItemWidth(-1);
-    ImGui::InputTextWithHint("##ntok", i18n::Tr("Оставьте пустым, если сервер без пароля", "Leave empty if server has no token"), netTokenBuf_, sizeof(netTokenBuf_), ImGuiInputTextFlags_Password);
+    ImGui::BeginChild("##net_body", ImVec2(-1, H - 172.0f), false, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     ImGui::Spacing();
 
-    // Concise mini-guide box (auto-sized, no scrollbar!)
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(t.accentPrimary.x, t.accentPrimary.y, t.accentPrimary.z, 0.08f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
-    ImGui::BeginChild("##net_guide", ImVec2(-1, 0),
-                      ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::PushFont(fontSmall_);
-    ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Как подключиться к сборке друга:", "How to join a friend's pack:"));
-    ImGui::TextWrapped("%s", i18n::Tr(
-        "1. Подключитесь к общей сети Tailscale или локальной сети.\n2. Попросите ссылку вида http://100.x.y.z:8080/pack/manifest.json и нажмите «Проверить адрес».",
-        "1. Join the same Tailscale or LAN network.\n2. Paste the http://100.x.y.z:8080/pack/manifest.json URL and click \"Verify URL\"."));
-    ImGui::PopFont();
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
+    if (netUiMode_ == 0) {
+        ImGui::TextUnformatted(i18n::Tr("IP друга, IP:порт или готовая ссылка:", "Friend's IP, IP:port, or full URL:"));
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##enurl", "100.121.112.61", easyNetInputBuf_, sizeof(easyNetInputBuf_));
+        if (!effectiveRaw.empty()) {
+            ImGui::PushFont(fontSmall_);
+            ImGui::TextColored(t.textMuted, "%s %s", i18n::Tr("Подключение к:", "Will connect to:"), effectiveUrl.c_str());
+            ImGui::PopFont();
+        }
+        ImGui::Spacing();
+        ImGui::TextUnformatted(i18n::Tr("Пароль (если друг задал):", "Password (if friend set one):"));
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##entok", i18n::Tr("Оставьте пустым, если без пароля", "Leave empty if no password"), netTokenBuf_, sizeof(netTokenBuf_), ImGuiInputTextFlags_Password);
+        ImGui::Spacing();
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(t.accentPrimary.x, t.accentPrimary.y, t.accentPrimary.z, 0.08f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+        ImGui::BeginChild("##net_easy_hint", ImVec2(-1, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Никаких команд и путей:", "No commands or paths needed:"));
+        ImGui::TextWrapped("%s", i18n::Tr(
+            "Просто вставьте IP друга (например, 100.121.112.61 из Tailscale или 192.168.1.5 из LAN). Лаунчер сам добавит http://, порт :8080 и /pack/manifest.json.",
+            "Just paste your friend's IP (e.g. 100.121.112.61 from Tailscale or 192.168.1.5 on LAN). The launcher automatically adds http://, :8080, and /pack/manifest.json."));
+        ImGui::PopFont();
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::TextUnformatted(i18n::Tr("Адрес manifest.json:", "manifest.json URL:"));
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##nurl", "http://100.64.0.10:8080/pack/manifest.json", netUrlBuf_, sizeof(netUrlBuf_));
+        ImGui::Spacing();
+        ImGui::TextUnformatted(i18n::Tr("Пароль или токен доступа:", "Password or access token:"));
+        ImGui::SetNextItemWidth(-1);
+        ImGui::InputTextWithHint("##ntok", i18n::Tr("Оставьте пустым, если сервер без пароля", "Leave empty if server has no token"), netTokenBuf_, sizeof(netTokenBuf_), ImGuiInputTextFlags_Password);
+        ImGui::Spacing();
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(t.accentPrimary.x, t.accentPrimary.y, t.accentPrimary.z, 0.08f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+        ImGui::BeginChild("##net_guide", ImVec2(-1, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Как подключиться к сборке друга:", "How to join a friend's pack:"));
+        ImGui::TextWrapped("%s", i18n::Tr(
+            "1. Подключитесь к общей сети Tailscale или локальной сети.\n2. Вставьте ссылку вида http://100.x.y.z:8080/pack/manifest.json и нажмите «Проверить адрес».",
+            "1. Join the same Tailscale or LAN network.\n2. Paste the http://100.x.y.z:8080/pack/manifest.json URL and click \"Verify URL\"."));
+        ImGui::PopFont();
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+    }
     ImGui::Spacing();
 
-    ImGui::BeginDisabled(netChecking_ || core::Trim(netUrlBuf_).empty());
+    ImGui::BeginDisabled(netChecking_ || effectiveUrl.empty());
     if (ImGui::Button(netChecking_ ? i18n::Tr("Проверка...", "Checking...") : i18n::Tr("Проверить адрес", "Verify URL"), ImVec2(190, 34))) {
         netChecking_ = true;
         netPreviewError_.clear();
         previewManifest_.reset();
-        const std::string url = core::Trim(netUrlBuf_);
+        const std::string url = effectiveUrl;
         const std::string tok = core::Trim(netTokenBuf_);
         RunBgThread([this, url, tok](std::stop_token st) {
             auto fetched = sync::FetchManifest(url, tok, st);
@@ -2455,7 +2667,7 @@ void LauncherUI::RenderModalAddNetwork(const ThemeConfig& t, float alpha, float 
         inst.loader = m.loader;
         inst.loaderVersion = m.loaderVersion;
         inst.kind = config::InstanceKind::Network;
-        inst.manifestUrl = core::Trim(netUrlBuf_);
+        inst.manifestUrl = effectiveUrl;
         inst.authToken = core::Trim(netTokenBuf_);
         inst.packVersion = m.version;
         std::error_code ec;
@@ -2586,7 +2798,14 @@ void LauncherUI::RenderModalImportPack(const ThemeConfig& t, float alpha, float 
         inst.loaderVersion = pack.loaderVersion;
         inst.kind = config::InstanceKind::Local;
         if (importIncludeJvmArgs_) {
-            if (!pack.jvmArgs.empty()) inst.customJvmArgs = pack.jvmArgs;
+            if (!pack.jvmArgs.empty() && importer::HasRiskyJvmArgs(pack.jvmArgs)) {
+                ShowToast(i18n::Tr("Пропущены тяжёлые JVM-флаги", "Skipped risky JVM flags"),
+                          i18n::Tr("Обнаружены ZGC/AlwaysPreTouch из другого лаунчера — они могут вызывать лаги. Использован безопасный G1GC.",
+                                   "Detected ZGC/AlwaysPreTouch flags from another launcher which can hurt FPS. Using safe G1GC instead."),
+                          true);
+            } else if (!pack.jvmArgs.empty()) {
+                inst.customJvmArgs = pack.jvmArgs;
+            }
             if (pack.ramMb >= 1024) inst.ramMb = std::min(pack.ramMb, systemRamMb_);
         }
         const fs::path destDir = config::GetInstanceDir(rootDir_, inst);
@@ -2620,8 +2839,8 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
     if (!inst) { activeModal_ = ActiveModal::None; return; }
 
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
-    constexpr float W = 620.0f;
-    constexpr float H = 500.0f;
+    constexpr float W = 640.0f;
+    constexpr float H = 550.0f;
     ImGui::SetNextWindowPos(ImVec2((disp.x - W) * 0.5f, (disp.y - H) * 0.5f + yOffset));
     ImGui::SetNextWindowSize(ImVec2(W, H));
     ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
@@ -2629,58 +2848,206 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
     ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(t.cardBg.x, t.cardBg.y, t.cardBg.z, 1.0f));
     ImGui::Begin("##ModalExport", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
 
-    ImGui::GetWindowDrawList()->AddRect(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + W, ImGui::GetWindowPos().y + H),
-                                        ToCol32(t.borderAccent), t.childRounding, ImDrawFlags_None, 1.5f);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 wp = ImGui::GetWindowPos();
+    dl->AddRect(wp, ImVec2(wp.x + W, wp.y + H), ToCol32(t.borderAccent), t.childRounding, ImDrawFlags_None, 1.5f);
     ImGui::PushFont(fontBold_);
     ImGui::TextColored(t.textAccent, i18n::Tr("Выложить сборку: %s", "Export pack: %s"), inst->name.c_str());
     ImGui::PopFont();
     ImGui::Separator();
 
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    ImGui::BeginChild("##exp_body", ImVec2(-1, H - 122.0f), false);
-    ImGui::Spacing();
-    ImGui::RadioButton(i18n::Tr("Для игроков (manifest.json)", "Players (manifest.json)"), &exportMode_, 0);
-    ImGui::SameLine(0, 24);
-    ImGui::RadioButton(i18n::Tr("Для Linux-сервера (start.sh)", "Linux server (start.sh)"), &exportMode_, 1);
-    ImGui::Spacing();
-    ImGui::TextUnformatted(i18n::Tr("Папка для сохранения:", "Output folder:"));
-    ImGui::SetNextItemWidth(W - 160);
-    ImGui::InputTextWithHint("##eout", i18n::Tr("Выберите папку через «Обзор...»", "Pick a folder via Browse..."), exportOutDirBuf_, sizeof(exportOutDirBuf_));
-    ImGui::SameLine(0, 10);
-    if (ImGui::Button(i18n::Tr("Обзор...", "Browse..."), ImVec2(96, 0))) {
-        const std::string chosen = BrowseForFolder(i18n::Tr("Выберите папку экспорта", "Select export folder"));
-        if (!chosen.empty()) CopyToBuf(exportOutDirBuf_, sizeof(exportOutDirBuf_), chosen);
+    // Easy / Advanced segmented switcher
+    {
+        ImGui::Spacing();
+        const ImVec2 segPos = ImGui::GetCursorScreenPos();
+        const float segW = W - 48.0f;
+        const float halfW = (segW - 8.0f) * 0.5f;
+        dl->AddRectFilled(segPos, ImVec2(segPos.x + segW, segPos.y + 34.0f), ToCol32(t.frameBg, 0.55f), 8.0f);
+        if (DrawSegmentedTab(dl, fontRegular_, "##exp_tab_easy",
+                             i18n::Tr("Простой (раздать другу)", "Easy (Share to friend)"),
+                             ImVec2(segPos.x + 2, segPos.y + 2),
+                             ImVec2(segPos.x + halfW + 2, segPos.y + 32.0f),
+                             exportUiMode_ == 0, t)) {
+            exportUiMode_ = 0;
+            RefreshDetectedAdapters();
+        }
+        if (DrawSegmentedTab(dl, fontRegular_, "##exp_tab_adv",
+                             i18n::Tr("Расширенный (экспорт)", "Advanced (Manual export)"),
+                             ImVec2(segPos.x + halfW + 6, segPos.y + 2),
+                             ImVec2(segPos.x + segW - 2, segPos.y + 32.0f),
+                             exportUiMode_ == 1, t)) {
+            exportUiMode_ = 1;
+        }
+        ImGui::SetCursorScreenPos(ImVec2(segPos.x, segPos.y + 42.0f));
     }
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("##exp_body", ImVec2(-1, H - 172.0f), false);
     ImGui::Spacing();
 
-    if (exportMode_ == 0) {
-        ImGui::TextUnformatted(i18n::Tr("Базовый адрес / хост (пропишется в manifest.json):", "Base URL / host (written into manifest.json):"));
-        ImGui::SetNextItemWidth(-1);
-        ImGui::InputTextWithHint("##ebase", "http://100.64.0.10:8080/pack/", exportBaseUrlBuf_, sizeof(exportBaseUrlBuf_));
-        ImGui::Spacing();
-        ImGui::TextUnformatted(i18n::Tr("Версия пакета:", "Pack version:"));
-        ImGui::SetNextItemWidth(160);
-        ImGui::InputTextWithHint("##ever", "1.0.0", exportPackVerBuf_, sizeof(exportPackVerBuf_));
-        ImGui::Spacing();
-        ImGui::Checkbox("mods/", &exportDirMods_);
-        ImGui::SameLine(0, 20);
-        ImGui::Checkbox("config/", &exportDirConfig_);
-        ImGui::SameLine(0, 20);
-        ImGui::Checkbox("resourcepacks/", &exportDirResourcePacks_);
-    } else {
-        ImGui::SetNextItemWidth(120);
-        ImGui::SliderInt(i18n::Tr("Мин ГБ##smin", "Min GB##smin"), &exportServerMinRamGb_, 1, 32);
-        ImGui::SameLine(0, 20);
-        ImGui::SetNextItemWidth(120);
-        ImGui::SliderInt(i18n::Tr("Макс ГБ##smax", "Max GB##smax"), &exportServerMaxRamGb_, exportServerMinRamGb_, 64);
-        ImGui::Checkbox(i18n::Tr("Флаги G1GC (Aikar)", "G1GC flags (Aikar)"), &exportServerAikar_);
-        ImGui::Spacing();
-        ImGui::BeginChild("##srv_mods", ImVec2(-1, 175), true);
-        for (auto& m : exportServerMods_) {
-            std::string label = m.filename + (m.likelyClientOnly ? i18n::Tr("  [клиентский?]", "  [client-only?]") : "");
-            ImGui::Checkbox(label.c_str(), &m.include);
+    if (exportUiMode_ == 0) {
+        const bool isServing = shareServer_.IsRunning();
+        const auto sStats = shareServer_.GetStats();
+
+        ImGui::TextUnformatted(i18n::Tr("Сеть для раздачи (определяется автоматически):", "Network adapter (auto-detected):"));
+        const float comboW = W - 172.0f;
+        ImGui::SetNextItemWidth(comboW);
+        const std::string curAdapterLabel =
+            (selectedAdapterIdx_ >= 0 && selectedAdapterIdx_ < static_cast<int>(detectedAdapters_.size()))
+                ? detectedAdapters_[selectedAdapterIdx_].label
+                : i18n::Tr("Нет активных сетей", "No active adapters");
+        if (ImGui::BeginCombo("##easy_adapter", curAdapterLabel.c_str())) {
+            for (int i = 0; i < static_cast<int>(detectedAdapters_.size()); ++i) {
+                const auto& ad = detectedAdapters_[i];
+                if (ImGui::Selectable(ad.label.c_str(), i == selectedAdapterIdx_)) {
+                    selectedAdapterIdx_ = i;
+                    CopyToBuf(easyShareIpBuf_, sizeof(easyShareIpBuf_), ad.ip);
+                }
+            }
+            ImGui::EndCombo();
         }
+        ImGui::SameLine(0, 8);
+        if (ImGui::Button(i18n::Tr("Обновить", "Refresh"), ImVec2(106, 0))) {
+            RefreshDetectedAdapters();
+        }
+        ImGui::Spacing();
+
+        ImGui::TextUnformatted(i18n::Tr("IP-адрес:", "IP address:"));
+        ImGui::SameLine(270.0f);
+        ImGui::TextUnformatted(i18n::Tr("Порт:", "Port:"));
+        ImGui::SetNextItemWidth(250.0f);
+        ImGui::InputTextWithHint("##es_ip", "100.121.112.61", easyShareIpBuf_, sizeof(easyShareIpBuf_));
+        ImGui::SameLine(270.0f);
+        ImGui::SetNextItemWidth(110.0f);
+        ImGui::InputInt("##es_port", &easySharePort_, 0, 0);
+        easySharePort_ = std::clamp(easySharePort_, 1, 65535);
+        ImGui::Spacing();
+
+        ImGui::TextUnformatted(i18n::Tr("Пароль (необязательно):", "Password (optional):"));
+        ImGui::SetNextItemWidth(250.0f);
+        ImGui::InputTextWithHint("##es_tok", i18n::Tr("Пусто = без пароля", "Empty = no password"),
+                                 easyShareTokenBuf_, sizeof(easyShareTokenBuf_), ImGuiInputTextFlags_Password);
+        ImGui::Spacing();
+
+        const std::string shareIp = core::Trim(easyShareIpBuf_).empty() ? "127.0.0.1" : core::Trim(easyShareIpBuf_);
+        const int sharePort = isServing ? sStats.port : easySharePort_;
+        const std::string baseUrlPreview = "http://" + shareIp + ":" + std::to_string(sharePort) + "/pack/";
+        const std::string manifestUrlPreview = baseUrlPreview + "manifest.json";
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(t.accentPrimary.x, t.accentPrimary.y, t.accentPrimary.z, 0.08f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+        ImGui::BeginChild("##es_url_box", ImVec2(-1, 0),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Ссылка для друга:", "Link for your friend:"));
+        ImGui::TextColored(t.textPrimary, "%s", manifestUrlPreview.c_str());
+        ImGui::TextColored(t.textMuted, "%s", i18n::Tr(
+            "Встроенный сервер сам раздаёт файлы с поддержкой докачки. Держите лаунчер открытым, пока друг качает.",
+            "Built-in server serves files directly without Python/Node. Keep the launcher open while your friend downloads."));
+        ImGui::PopFont();
         ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+
+        if (isServing) {
+            ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(t.statusReady.x, t.statusReady.y, t.statusReady.z, 0.14f));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14, 10));
+            ImGui::BeginChild("##es_live", ImVec2(-1, 0),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+            ImGui::TextColored(t.statusReady, i18n::Tr("Раздача активна на порту %d", "Sharing active on port %d"), sStats.port);
+            ImGui::PushFont(fontSmall_);
+            ImGui::TextColored(t.textSecondary,
+                               i18n::Tr("Запросов: %llu  •  Отдано: %s  •  Подключений: %zu",
+                                        "Requests: %llu  •  Sent: %s  •  Active: %zu"),
+                               static_cast<unsigned long long>(sStats.requestsServed),
+                               core::FormatBytes(sStats.bytesSent).c_str(),
+                               sStats.activeClients);
+            ImGui::PopFont();
+            ImGui::EndChild();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            ImGui::Spacing();
+        }
+
+        if (ImGui::Button(i18n::Tr("Скопировать ссылку", "Copy link"), ImVec2(175, 32))) {
+            CopyTextToClipboard(manifestUrlPreview);
+            ShowToast(i18n::Tr("Скопировано", "Copied"), manifestUrlPreview);
+        }
+        ImGui::SameLine(0, 8);
+        if (ImGui::Button(i18n::Tr("Открыть порт в Брандмауэре", "Open Firewall Port"), ImVec2(235, 32))) {
+            if (net::OpenFirewallPortElevated(sharePort)) {
+                ShowToast(i18n::Tr("Брандмауэр Windows", "Windows Firewall"),
+                          i18n::Tr("Правило добавлено для TCP порта.", "Firewall rule requested for TCP port."));
+            } else {
+                ShowToast(i18n::Tr("Брандмауэр Windows", "Windows Firewall"),
+                          i18n::Tr("Запрос отменён или не удалось запустить netsh.", "Elevation canceled or failed to run netsh."), true);
+            }
+        }
+        if (isServing) {
+            ImGui::SameLine(0, 8);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(t.statusError.x, t.statusError.y, t.statusError.z, 0.20f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(t.statusError.x, t.statusError.y, t.statusError.z, 0.36f));
+            ImGui::PushStyleColor(ImGuiCol_Text, t.statusError);
+            if (ImGui::Button(i18n::Tr("Остановить", "Stop"), ImVec2(118, 32))) {
+                shareServer_.Stop();
+                ShowToast(i18n::Tr("Раздача остановлена", "Sharing stopped"));
+            }
+            ImGui::PopStyleColor(3);
+        }
+    } else {
+        ImGui::RadioButton(i18n::Tr("Для игроков (manifest.json)", "Players (manifest.json)"), &exportMode_, 0);
+        ImGui::SameLine(0, 24);
+        ImGui::RadioButton(i18n::Tr("Для Linux-сервера (start.sh)", "Linux server (start.sh)"), &exportMode_, 1);
+        ImGui::Spacing();
+        ImGui::TextUnformatted(i18n::Tr("Папка для сохранения:", "Output folder:"));
+        ImGui::SetNextItemWidth(W - 160);
+        ImGui::InputTextWithHint("##eout", i18n::Tr("Выберите папку через «Обзор...»", "Pick a folder via Browse..."), exportOutDirBuf_, sizeof(exportOutDirBuf_));
+        ImGui::SameLine(0, 10);
+        if (ImGui::Button(i18n::Tr("Обзор...", "Browse..."), ImVec2(96, 0))) {
+            const std::string chosen = BrowseForFolder(i18n::Tr("Выберите папку экспорта", "Select export folder"));
+            if (!chosen.empty()) CopyToBuf(exportOutDirBuf_, sizeof(exportOutDirBuf_), chosen);
+        }
+        ImGui::Spacing();
+
+        if (exportMode_ == 0) {
+            ImGui::TextUnformatted(i18n::Tr("Базовый адрес / хост (пропишется в manifest.json):", "Base URL / host (written into manifest.json):"));
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextWithHint("##ebase", "http://100.64.0.10:8080/pack/", exportBaseUrlBuf_, sizeof(exportBaseUrlBuf_));
+            if (UrlHostLooksPrivateWithoutPort(exportBaseUrlBuf_)) {
+                ImGui::PushFont(fontSmall_);
+                ImGui::TextColored(t.statusWarning, "%s", i18n::Tr(
+                    "Похоже, не указан порт (например, :8080). Без порта друг получит ошибку тайм-аута 12002!",
+                    "Port appears to be missing (e.g. :8080). Without a port your friend may get timeout error 12002!"));
+                ImGui::PopFont();
+            }
+            ImGui::Spacing();
+            ImGui::TextUnformatted(i18n::Tr("Версия пакета:", "Pack version:"));
+            ImGui::SetNextItemWidth(160);
+            ImGui::InputTextWithHint("##ever", "1.0.0", exportPackVerBuf_, sizeof(exportPackVerBuf_));
+            ImGui::Spacing();
+            ImGui::Checkbox("mods/", &exportDirMods_);
+            ImGui::SameLine(0, 20);
+            ImGui::Checkbox("config/", &exportDirConfig_);
+            ImGui::SameLine(0, 20);
+            ImGui::Checkbox("resourcepacks/", &exportDirResourcePacks_);
+        } else {
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt(i18n::Tr("Мин ГБ##smin", "Min GB##smin"), &exportServerMinRamGb_, 1, 32);
+            ImGui::SameLine(0, 20);
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt(i18n::Tr("Макс ГБ##smax", "Max GB##smax"), &exportServerMaxRamGb_, exportServerMinRamGb_, 64);
+            ImGui::Checkbox(i18n::Tr("Флаги G1GC (Aikar)", "G1GC flags (Aikar)"), &exportServerAikar_);
+            ImGui::Spacing();
+            ImGui::BeginChild("##srv_mods", ImVec2(-1, 165), true);
+            for (auto& m : exportServerMods_) {
+                std::string label = m.filename + (m.likelyClientOnly ? i18n::Tr("  [клиентский?]", "  [client-only?]") : "");
+                ImGui::Checkbox(label.c_str(), &m.include);
+            }
+            ImGui::EndChild();
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleColor();
@@ -2690,43 +3057,89 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
     if (ImGui::Button(i18n::Tr("Подробный гайд...", "Full guide..."), ImVec2(154, 36))) {
         activeModal_ = ActiveModal::NetworkGuide;
     }
-    ImGui::SameLine(W - 268.0f);
-    if (ImGui::Button(i18n::Tr("Отмена", "Cancel"), ImVec2(106, 36))) activeModal_ = ActiveModal::None;
-    ImGui::SameLine(0, 10);
-    ImGui::BeginDisabled(core::Trim(exportOutDirBuf_).empty() || tasks_.IsBusy());
-    if (ImGui::Button(i18n::Tr("Экспортировать", "Export"), ImVec2(132, 36))) {
-        const config::InstanceConfig instCopy = *inst;
-        const fs::path instDir = config::GetInstanceDir(rootDir_, instCopy);
-        const fs::path outDir = core::Utf8ToPath(core::Trim(exportOutDirBuf_));
-        if (exportMode_ == 0) {
+    if (exportUiMode_ == 0) {
+        ImGui::SameLine(W - 386.0f);
+        if (ImGui::Button(i18n::Tr("Закрыть", "Close"), ImVec2(100, 36))) activeModal_ = ActiveModal::None;
+        ImGui::SameLine(0, 10);
+        ImGui::BeginDisabled(tasks_.IsBusy());
+        const bool isServing = shareServer_.IsRunning();
+        if (ImGui::Button(isServing
+                              ? i18n::Tr("Обновить раздачу", "Update & Restart Share")
+                              : i18n::Tr("Подготовить и запустить", "Prepare & Start Sharing"),
+                          ImVec2(252, 36))) {
+            const config::InstanceConfig instCopy = *inst;
+            const fs::path instDir = config::GetInstanceDir(rootDir_, instCopy);
+            const fs::path outDir = rootDir_ / "shared_packs" / core::Utf8ToPath(instCopy.id);
+            const std::string ip = core::Trim(easyShareIpBuf_).empty() ? "127.0.0.1" : core::Trim(easyShareIpBuf_);
+            const int port = std::clamp(easySharePort_, 1, 65535);
+            const std::string token = core::Trim(easyShareTokenBuf_);
+
             exporter::ClientExportOptions opts;
             opts.outputDir = outDir;
-            opts.baseUrl = core::Trim(exportBaseUrlBuf_);
-            opts.packVersion = core::Trim(exportPackVerBuf_);
-            opts.trackedDirs.clear();
-            if (exportDirMods_) opts.trackedDirs.push_back("mods");
-            if (exportDirConfig_) opts.trackedDirs.push_back("config");
-            if (exportDirResourcePacks_) opts.trackedDirs.push_back("resourcepacks");
-            tasks_.StartTask(i18n::Tr("Экспорт сборки", "Exporting pack"), [this, instCopy, instDir, opts, outDir](core::TaskManager& tm, std::stop_token st) {
+            opts.baseUrl = "http://" + ip + ":" + std::to_string(port) + "/pack/";
+            opts.packVersion = instCopy.packVersion.empty() ? "1.0.0" : instCopy.packVersion;
+            opts.trackedDirs = {"mods", "config", "resourcepacks"};
+
+            tasks_.StartTask(i18n::Tr("Подготовка раздачи", "Preparing pack share"), [this, instCopy, instDir, opts, outDir, port, token, ip](core::TaskManager& tm, std::stop_token st) {
                 const auto res = exporter::ExportClientPack(instCopy, instDir, opts, [&](float pr, const std::string& txt) { tm.SetProgress(pr, txt); }, st);
-                tm.PostUiEvent([this, res, outDir]() {
-                    if (res.ok) { ShowToast(i18n::Tr("Экспорт завершён", "Export complete"), std::string(i18n::Tr("Файлов: ", "Files: ")) + std::to_string(res.filesExported)); OpenPathInShell(outDir); }
-                    else ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
-                });
-            });
-        } else {
-            exporter::ServerExportOptions opts{outDir, exportServerMinRamGb_, exportServerMaxRamGb_, exportServerAikar_, exportServerMods_};
-            tasks_.StartTask(i18n::Tr("Экспорт сервера", "Exporting server"), [this, instCopy, instDir, opts, outDir](core::TaskManager& tm, std::stop_token st) {
-                const auto res = exporter::ExportServerPack(instCopy, instDir, opts, [&](float pr, const std::string& txt) { tm.SetProgress(pr, txt); }, st);
-                tm.PostUiEvent([this, res, outDir]() {
-                    if (res.ok) { ShowToast(i18n::Tr("Серверный пакет готов", "Server pack ready"), i18n::Tr("start.sh создан с Unix LF.", "start.sh created with Unix LF.")); OpenPathInShell(outDir); }
-                    else ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
+                if (st.stop_requested()) return;
+                tm.PostUiEvent([this, res, outDir, port, token, ip]() {
+                    if (!res.ok) {
+                        ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
+                        return;
+                    }
+                    std::string srvErr;
+                    if (shareServer_.Start(outDir, port, token, srvErr)) {
+                        const std::string url = "http://" + ip + ":" + std::to_string(shareServer_.ActivePort()) + "/pack/manifest.json";
+                        CopyTextToClipboard(url);
+                        ShowToast(i18n::Tr("Раздача запущена!", "Sharing started!"),
+                                  std::string(i18n::Tr("Ссылка скопирована: ", "Copied link: ")) + url);
+                    } else {
+                        ShowToast(i18n::Tr("Не удалось запустить сервер", "Failed to start server"), srvErr, true);
+                    }
                 });
             });
         }
-        activeModal_ = ActiveModal::None;
+        ImGui::EndDisabled();
+    } else {
+        ImGui::SameLine(W - 268.0f);
+        if (ImGui::Button(i18n::Tr("Отмена", "Cancel"), ImVec2(106, 36))) activeModal_ = ActiveModal::None;
+        ImGui::SameLine(0, 10);
+        ImGui::BeginDisabled(core::Trim(exportOutDirBuf_).empty() || tasks_.IsBusy());
+        if (ImGui::Button(i18n::Tr("Экспортировать", "Export"), ImVec2(132, 36))) {
+            const config::InstanceConfig instCopy = *inst;
+            const fs::path instDir = config::GetInstanceDir(rootDir_, instCopy);
+            const fs::path outDir = core::Utf8ToPath(core::Trim(exportOutDirBuf_));
+            if (exportMode_ == 0) {
+                exporter::ClientExportOptions opts;
+                opts.outputDir = outDir;
+                opts.baseUrl = core::Trim(exportBaseUrlBuf_);
+                opts.packVersion = core::Trim(exportPackVerBuf_);
+                opts.trackedDirs.clear();
+                if (exportDirMods_) opts.trackedDirs.push_back("mods");
+                if (exportDirConfig_) opts.trackedDirs.push_back("config");
+                if (exportDirResourcePacks_) opts.trackedDirs.push_back("resourcepacks");
+                tasks_.StartTask(i18n::Tr("Экспорт сборки", "Exporting pack"), [this, instCopy, instDir, opts, outDir](core::TaskManager& tm, std::stop_token st) {
+                    const auto res = exporter::ExportClientPack(instCopy, instDir, opts, [&](float pr, const std::string& txt) { tm.SetProgress(pr, txt); }, st);
+                    tm.PostUiEvent([this, res, outDir]() {
+                        if (res.ok) { ShowToast(i18n::Tr("Экспорт завершён", "Export complete"), std::string(i18n::Tr("Файлов: ", "Files: ")) + std::to_string(res.filesExported)); OpenPathInShell(outDir); }
+                        else ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
+                    });
+                });
+            } else {
+                exporter::ServerExportOptions opts{outDir, exportServerMinRamGb_, exportServerMaxRamGb_, exportServerAikar_, exportServerMods_};
+                tasks_.StartTask(i18n::Tr("Экспорт сервера", "Exporting server"), [this, instCopy, instDir, opts, outDir](core::TaskManager& tm, std::stop_token st) {
+                    const auto res = exporter::ExportServerPack(instCopy, instDir, opts, [&](float pr, const std::string& txt) { tm.SetProgress(pr, txt); }, st);
+                    tm.PostUiEvent([this, res, outDir]() {
+                        if (res.ok) { ShowToast(i18n::Tr("Серверный пакет готов", "Server pack ready"), i18n::Tr("start.sh создан с Unix LF.", "start.sh created with Unix LF.")); OpenPathInShell(outDir); }
+                        else ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
+                    });
+                });
+            }
+            activeModal_ = ActiveModal::None;
+        }
+        ImGui::EndDisabled();
     }
-    ImGui::EndDisabled();
 
     ImGui::End();
     ImGui::PopStyleColor();
@@ -2860,14 +3273,19 @@ void LauncherUI::RenderModalSettings(const ThemeConfig& t, float alpha, float yO
                     std::string label = preset.sourceLabel;
                     if (preset.ramMb > 0) label += " (" + std::to_string(preset.ramMb) + i18n::Tr(" МБ)", " MB)");
                     if (ImGui::Selectable(label.c_str())) {
-                        if (!preset.jvmArgs.empty()) {
+                        if (!preset.jvmArgs.empty() && importer::HasRiskyJvmArgs(preset.jvmArgs)) {
+                            ShowToast(i18n::Tr("Пропущены тяжёлые JVM-флаги", "Skipped risky JVM flags"),
+                                      i18n::Tr("В пресете найдены ZGC/AlwaysPreTouch — они могут просаживать FPS и забивать swap. Оставлены безопасные настройки.",
+                                               "Preset contains ZGC/AlwaysPreTouch which can drop FPS and fill swap. Keeping safe settings instead."),
+                                      true);
+                        } else if (!preset.jvmArgs.empty()) {
                             CopyToBuf(jvmArgsBuf_, sizeof(jvmArgsBuf_), preset.jvmArgs);
                             config_.defaultJvmArgs = preset.jvmArgs;
+                            ShowToast(i18n::Tr("Аргументы импортированы", "JVM args imported"), preset.sourceLabel);
                         }
                         if (preset.ramMb >= 1024 && preset.ramMb <= systemRamMb_) {
                             config_.defaultRamMb = preset.ramMb;
                         }
-                        ShowToast(i18n::Tr("Аргументы импортированы", "JVM args imported"), preset.sourceLabel);
                     }
                 }
                 if (!anyItem) {
@@ -2876,6 +3294,32 @@ void LauncherUI::RenderModalSettings(const ThemeConfig& t, float alpha, float yO
                 ImGui::EndCombo();
             }
             ImGui::Spacing();
+            ImGui::TextUnformatted(i18n::Tr("Свой UUID игрока (необязательно):", "Custom player UUID (optional):"));
+            ImGui::SetNextItemWidth(std::min(360.0f, W - 260.0f));
+            ImGui::InputTextWithHint("##cuuid", i18n::Tr("Пусто = авто-UUID из ника", "Empty = auto-UUID from nickname"), customUuidBuf_, sizeof(customUuidBuf_));
+            if (!externalNicknames_.empty()) {
+                bool anyUuid = false;
+                for (const auto& sug : externalNicknames_) {
+                    if (!sug.uuid.empty()) { anyUuid = true; break; }
+                }
+                if (anyUuid) {
+                    ImGui::SameLine(0, 8);
+                    ImGui::SetNextItemWidth(190.0f);
+                    if (ImGui::BeginCombo("##s_uuid_imp", i18n::Tr("Взять из лаунчера...", "From launcher..."))) {
+                        for (const auto& sug : externalNicknames_) {
+                            if (sug.uuid.empty()) continue;
+                            const std::string itemLabel = sug.launcherName + ": " + sug.nickname;
+                            if (ImGui::Selectable(itemLabel.c_str())) {
+                                CopyToBuf(customUuidBuf_, sizeof(customUuidBuf_), sug.uuid);
+                                ShowToast(i18n::Tr("UUID подставлен", "UUID filled in"), sug.uuid);
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
+            }
+            ImGui::Spacing();
+            ImGui::Checkbox(i18n::Tr("Оффлайн-режим для Open to LAN (автомод LAN Server Properties)", "Offline mode for Open to LAN (auto-install LAN Server Properties)"), &config_.offlineLanEnabled);
             ImGui::Checkbox(i18n::Tr("Сворачивать в трей во время игры", "Minimize to tray while playing"), &config_.minimizeToTrayOnLaunch);
             ImGui::Spacing();
             ImGui::Separator();
@@ -2947,12 +3391,21 @@ void LauncherUI::RenderModalSettings(const ThemeConfig& t, float alpha, float yO
     if (ImGui::Button(i18n::Tr("Закрыть", "Close"), ImVec2(106, 36))) activeModal_ = ActiveModal::None;
     ImGui::SameLine(0, 10);
     if (ImGui::Button(i18n::Tr("Сохранить", "Save"), ImVec2(114, 36))) {
-        config_.javaPath = core::Trim(javaPathBuf_);
-        config_.defaultJvmArgs = core::Trim(jvmArgsBuf_);
-        config_.updateManifestUrl = core::Trim(updateUrlBuf_);
-        SaveConfig();
-        activeModal_ = ActiveModal::None;
-        ShowToast(i18n::Tr("Настройки сохранены", "Settings saved"));
+        const std::string rawUuid = core::Trim(customUuidBuf_);
+        if (!rawUuid.empty() && !config::IsValidUuidString(rawUuid)) {
+            ShowToast(i18n::Tr("Неверный формат UUID", "Invalid UUID format"),
+                      i18n::Tr("Укажите 32 hex-символа или UUID вида xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.",
+                               "Enter 32 hex characters or dashed UUID format."), true);
+        } else {
+            config_.customUuid = rawUuid.empty() ? "" : config::NormalizeUuidString(rawUuid);
+            CopyToBuf(customUuidBuf_, sizeof(customUuidBuf_), config_.customUuid);
+            config_.javaPath = core::Trim(javaPathBuf_);
+            config_.defaultJvmArgs = core::Trim(jvmArgsBuf_);
+            config_.updateManifestUrl = core::Trim(updateUrlBuf_);
+            SaveConfig();
+            activeModal_ = ActiveModal::None;
+            ShowToast(i18n::Tr("Настройки сохранены", "Settings saved"));
+        }
     }
 
     ImGui::End();
@@ -3260,6 +3713,51 @@ void LauncherUI::RenderModalUninstallSelf(const ThemeConfig& t, float alpha, flo
     ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
     if (ImGui::Button(i18n::Tr("Удалить", "Uninstall"), ImVec2(114, 36))) {
         ExecutePortableSelfUninstall();
+    }
+    ImGui::PopStyleColor(2);
+
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
+}
+
+void LauncherUI::RenderModalOfflineLaunchPrompt(const ThemeConfig& t, float alpha, float yOffset) {
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    constexpr float W = 510.0f;
+    constexpr float H = 250.0f;
+    ImGui::SetNextWindowPos(ImVec2((disp.x - W) * 0.5f, (disp.y - H) * 0.5f + yOffset));
+    ImGui::SetNextWindowSize(ImVec2(W, H));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(24, 20));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(t.cardBg.x, t.cardBg.y, t.cardBg.z, 1.0f));
+    ImGui::Begin("##ModalOfflineLaunch", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+
+    ImGui::GetWindowDrawList()->AddRect(ImGui::GetWindowPos(), ImVec2(ImGui::GetWindowPos().x + W, ImGui::GetWindowPos().y + H),
+                                        ToCol32(t.statusWarning), t.childRounding, ImDrawFlags_None, 1.5f);
+    ImGui::PushFont(fontBold_);
+    ImGui::TextColored(t.statusWarning, "%s", i18n::Tr("Нет связи с сервером сборки", "Pack server unreachable"));
+    ImGui::PopFont();
+    ImGui::Spacing();
+    ImGui::TextWrapped("%s", i18n::Tr(
+        "Не удалось проверить обновления сетевой сборки, но локальные моды уже скачаны. Запустить игру без проверки обновлений?",
+        "Could not reach the pack server to check updates, but local mods are already installed. Launch offline without syncing?"));
+    if (!offlinePromptError_.empty()) {
+        ImGui::Spacing();
+        ImGui::PushFont(fontSmall_);
+        ImGui::TextColored(t.textMuted, "%s", core::TruncateUtf8(offlinePromptError_, 110).c_str());
+        ImGui::PopFont();
+    }
+
+    ImGui::SetCursorPos(ImVec2(24.0f, H - 56.0f));
+    if (ImGui::Button(i18n::Tr("Отмена", "Cancel"), ImVec2(110, 36))) {
+        activeModal_ = ActiveModal::None;
+    }
+    ImGui::SameLine(0, 12);
+    ImGui::PushStyleColor(ImGuiCol_Button, t.accentPrimary);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+    if (ImGui::Button(i18n::Tr("Запустить локально без проверки обновлений", "Launch locally without sync"), ImVec2(W - 170.0f, 36))) {
+        activeModal_ = ActiveModal::None;
+        TriggerLaunchSelected(true);
     }
     ImGui::PopStyleColor(2);
 

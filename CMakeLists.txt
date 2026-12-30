@@ -50,6 +50,7 @@ add_library(mclauncher_core STATIC
     src/core/Encoding.cpp
     src/core/Crypto.cpp
     src/core/HttpClient.cpp
+    src/net/PackShareServer.cpp
     src/core/TaskManager.cpp
     src/config/Config.cpp
     src/installer/MojangInstaller.cpp
@@ -68,6 +69,8 @@ target_include_directories(mclauncher_core PUBLIC
 target_link_libraries(mclauncher_core PUBLIC
     nlohmann_json::nlohmann_json
     winhttp
+    ws2_32
+    iphlpapi
     bcrypt
     advapi32
     shell32
@@ -179,15 +182,15 @@ if(MSVC)
     target_link_options(ApexSetupStub PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup)
 endif()
 
-# Build single-file installer: ApexNativeMC_Setup_0.9.2.exe
+# Build single-file installer: ApexNativeMC_Setup_0.9.4.exe
 add_custom_target(ApexInstaller ALL
     COMMAND "$<TARGET_FILE:ApexPackager>"
         "$<TARGET_FILE:ApexSetupStub>"
         "$<TARGET_FILE:ApexNativeMC>"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets"
-        "${CMAKE_BINARY_DIR}/ApexNativeMC_Setup_0.9.2.exe"
+        "${CMAKE_BINARY_DIR}/ApexNativeMC_Setup_0.9.4.exe"
     DEPENDS ApexPackager ApexSetupStub ApexNativeMC
-    COMMENT "Packaging ApexNativeMC_Setup_0.9.2.exe..."
+    COMMENT "Packaging ApexNativeMC_Setup_0.9.4.exe..."
     VERBATIM
 )
 

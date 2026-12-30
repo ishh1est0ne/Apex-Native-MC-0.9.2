@@ -52,6 +52,7 @@ struct SyncResult {
 using SyncProgressFn = std::function<void(float progress, const std::string& statusText)>;
 
 bool IsProtectedPath(std::string_view relPath);
+std::string NormalizeManifestUrl(const std::string& rawInput);
 
 FetchManifestResult ParseManifestJson(const std::string& jsonText, const std::string& sourceUrl = {});
 FetchManifestResult FetchManifest(const std::string& url,
