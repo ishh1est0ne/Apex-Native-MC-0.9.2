@@ -16,6 +16,7 @@ struct ClientExportOptions {
     std::string baseUrl;
     std::string packVersion = "1.0.0";
     std::vector<std::string> trackedDirs = {"mods", "config", "resourcepacks"};
+    bool copyFiles = true;
 };
 
 struct ServerModEntry {

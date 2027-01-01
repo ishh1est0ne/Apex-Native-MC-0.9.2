@@ -1,6 +1,8 @@
 #include "net/PackShareServer.h"
 #include "core/Encoding.h"
+#include "core/Logger.h"
 #include "i18n/I18n.h"
+#include "sync/SyncManager.h"
 
 // Strict include order: Winsock2 before Windows.h
 #include <winsock2.h>
@@ -238,9 +240,10 @@ bool OpenFirewallPortElevated(int port) {
     const std::wstring ruleArgs =
         L"advfirewall firewall add rule name=\"Apex Native MC Pack Server (" +
         std::to_wstring(port) +
-        L")\" dir=in action=allow protocol=TCP localport=" +
+        L")\" dir=in action=allow protocol=TCP profile=private localport=" +
         std::to_wstring(port);
 
+    core::log::Info("PackShare", "Requesting private-profile firewall rule for TCP port " + std::to_string(port));
     const HINSTANCE res = ShellExecuteW(nullptr, L"runas", L"netsh.exe", ruleArgs.c_str(), nullptr, SW_HIDE);
     return reinterpret_cast<INT_PTR>(res) > 32;
 }
@@ -252,17 +255,21 @@ PackShareServer::~PackShareServer() {
 bool PackShareServer::Start(const fs::path& rootDir,
                             int port,
                             const std::string& authToken,
-                            std::string& outError) {
+                            std::string& outError,
+                            const fs::path& manifestOverride,
+                            const std::vector<std::string>& allowedDirs) {
     Stop();
 
     std::error_code ec;
     if (!fs::is_directory(rootDir, ec)) {
         outError = i18n::Tr("Папка раздачи не найдена", "Share directory not found");
+        core::log::Error("PackShare", "Start failed: root dir missing: " + core::PathToUtf8(rootDir));
         return false;
     }
 
     if (!AcquireWsa()) {
         outError = i18n::Tr("Не удалось инициализировать WinSock2", "Failed to initialize WinSock2");
+        core::log::Error("PackShare", "WSAStartup failed");
         return false;
     }
 
@@ -270,6 +277,7 @@ bool PackShareServer::Start(const fs::path& rootDir,
     if (sock.s == INVALID_SOCKET) {
         ReleaseWsa();
         outError = i18n::Tr("Не удалось создать сокет", "Failed to create socket");
+        core::log::Error("PackShare", "socket() failed");
         return false;
     }
 
@@ -286,6 +294,7 @@ bool PackShareServer::Start(const fs::path& rootDir,
         ReleaseWsa();
         outError = std::string(i18n::Tr("Не удалось занять порт ", "Failed to bind port ")) +
                    std::to_string(port) + " (WSA " + std::to_string(err) + ")";
+        core::log::Error("PackShare", "bind() failed on port " + std::to_string(port) + " WSA=" + std::to_string(err));
         return false;
     }
 
@@ -293,6 +302,7 @@ bool PackShareServer::Start(const fs::path& rootDir,
         const int err = WSAGetLastError();
         ReleaseWsa();
         outError = std::string(i18n::Tr("Ошибка listen (WSA ", "listen() failed (WSA ")) + std::to_string(err) + ")";
+        core::log::Error("PackShare", "listen() failed WSA=" + std::to_string(err));
         return false;
     }
 
@@ -303,9 +313,21 @@ bool PackShareServer::Start(const fs::path& rootDir,
         actualPort = ntohs(bound.sin_port);
     }
 
+    std::vector<std::string> normAllowed;
+    normAllowed.reserve(allowedDirs.size());
+    for (const auto& d : allowedDirs) {
+        std::string nd = core::ToLowerAscii(core::NormalizeRelPath(d));
+        while (!nd.empty() && nd.back() == '/') nd.pop_back();
+        if (!nd.empty() && core::IsSafeRelativePath(nd)) {
+            normAllowed.push_back(std::move(nd));
+        }
+    }
+
     {
         std::lock_guard lock(mutex_);
         rootDir_ = rootDir;
+        manifestOverride_ = manifestOverride;
+        allowedDirs_ = std::move(normAllowed);
         authToken_ = core::Trim(authToken);
         listenSocket_ = static_cast<uintptr_t>(sock.release());
     }
@@ -314,6 +336,10 @@ bool PackShareServer::Start(const fs::path& rootDir,
     requestsServed_.store(0, std::memory_order_release);
     bytesSent_.store(0, std::memory_order_release);
     running_.store(true, std::memory_order_release);
+
+    core::log::Info("PackShare", "Started on port " + std::to_string(actualPort) +
+                                     " | root=" + core::PathToUtf8(rootDir) +
+                                     " | zeroCopy=" + std::string(!manifestOverride.empty() ? "true" : "false"));
 
     acceptThread_ = std::jthread([this](std::stop_token st) { AcceptLoop(st); });
     return true;
@@ -412,10 +438,14 @@ void PackShareServer::HandleClient(uintptr_t rawSocket) {
     }
 
     fs::path rootCopy;
+    fs::path manifestOverrideCopy;
+    std::vector<std::string> allowedCopy;
     std::string tokenCopy;
     {
         std::lock_guard lock(mutex_);
         rootCopy = rootDir_;
+        manifestOverrideCopy = manifestOverride_;
+        allowedCopy = allowedDirs_;
         tokenCopy = authToken_;
     }
 
@@ -424,6 +454,7 @@ void PackShareServer::HandleClient(uintptr_t rawSocket) {
         const std::string xTok = ExtractHeaderValue(req, "x-auth-token");
         const std::string expectedBearer = "Bearer " + tokenCopy;
         if (bearer != expectedBearer && xTok != tokenCopy) {
+            core::log::Warn("PackShare", "401 Unauthorized request for " + rawTarget);
             SendSimpleResponse(sock.s, 401, "Unauthorized", "Invalid token");
             return;
         }
@@ -445,20 +476,51 @@ void PackShareServer::HandleClient(uintptr_t rawSocket) {
     }
     const std::string norm = core::NormalizeRelPath(decoded);
     if (norm.empty() || !core::IsSafeRelativePath(norm)) {
+        core::log::Warn("PackShare", "403 Forbidden (unsafe path): " + decoded);
         SendSimpleResponse(sock.s, 403, "Forbidden", "Invalid path");
         return;
     }
 
-    std::error_code ec;
-    fs::path target = rootCopy / core::Utf8ToPath(norm);
+    std::string effectiveRel = norm;
+    if (effectiveRel.rfind("pack/", 0) == 0) {
+        effectiveRel = effectiveRel.substr(5);
+    }
+    const std::string effectiveLower = core::ToLowerAscii(effectiveRel);
 
-    // Friendly alias: accept both /pack/<file> and /<file> seamlessly
-    if (!fs::is_regular_file(target, ec) && norm.rfind("pack/", 0) == 0) {
-        const std::string stripped = norm.substr(5);
-        if (!stripped.empty() && core::IsSafeRelativePath(stripped)) {
-            const fs::path alt = rootCopy / core::Utf8ToPath(stripped);
-            if (fs::is_regular_file(alt, ec)) {
-                target = alt;
+    std::error_code ec;
+    fs::path target;
+
+    if (effectiveLower == "manifest.json" && !manifestOverrideCopy.empty()) {
+        target = manifestOverrideCopy;
+    } else if (!allowedCopy.empty()) {
+        if (sync::IsProtectedPath(effectiveRel)) {
+            core::log::Warn("PackShare", "403 Forbidden (protected path): " + effectiveRel);
+            SendSimpleResponse(sock.s, 403, "Forbidden", "Protected path");
+            return;
+        }
+        bool inWhitelist = false;
+        for (const auto& dir : allowedCopy) {
+            if (effectiveLower.rfind(dir + "/", 0) == 0) {
+                inWhitelist = true;
+                break;
+            }
+        }
+        if (!inWhitelist) {
+            core::log::Warn("PackShare", "403 Forbidden (outside allowed dirs): " + effectiveRel);
+            SendSimpleResponse(sock.s, 403, "Forbidden", "Path not allowed");
+            return;
+        }
+        target = rootCopy / core::Utf8ToPath(effectiveRel);
+    } else {
+        target = rootCopy / core::Utf8ToPath(norm);
+        // Legacy alias: accept both /pack/<file> and /<file> seamlessly
+        if (!fs::is_regular_file(target, ec) && norm.rfind("pack/", 0) == 0) {
+            const std::string stripped = norm.substr(5);
+            if (!stripped.empty() && core::IsSafeRelativePath(stripped)) {
+                const fs::path alt = rootCopy / core::Utf8ToPath(stripped);
+                if (fs::is_regular_file(alt, ec)) {
+                    target = alt;
+                }
             }
         }
     }

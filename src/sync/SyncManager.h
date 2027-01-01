@@ -57,7 +57,9 @@ std::string NormalizeManifestUrl(const std::string& rawInput);
 FetchManifestResult ParseManifestJson(const std::string& jsonText, const std::string& sourceUrl = {});
 FetchManifestResult FetchManifest(const std::string& url,
                                   const std::string& authToken = {},
-                                  std::stop_token st = {});
+                                  std::stop_token st = {},
+                                  int timeoutMs = 4000,
+                                  int maxRetries = 2);
 
 SyncPlan ComputeSyncPlan(const std::filesystem::path& instanceDir,
                          const PackManifest& manifest,

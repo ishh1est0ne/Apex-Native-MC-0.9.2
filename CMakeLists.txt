@@ -1,4 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
+cmake_policy(SET CMP0091 NEW)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 project(ApexNativeMC LANGUAGES CXX RC)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -49,6 +51,7 @@ endif()
 add_library(mclauncher_core STATIC
     src/core/Encoding.cpp
     src/core/Crypto.cpp
+    src/core/Logger.cpp
     src/core/HttpClient.cpp
     src/net/PackShareServer.cpp
     src/core/TaskManager.cpp
@@ -182,15 +185,15 @@ if(MSVC)
     target_link_options(ApexSetupStub PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup)
 endif()
 
-# Build single-file installer: ApexNativeMC_Setup_0.9.4.exe
+# Build single-file installer: ApexNativeMC_Setup_0.9.5.exe
 add_custom_target(ApexInstaller ALL
     COMMAND "$<TARGET_FILE:ApexPackager>"
         "$<TARGET_FILE:ApexSetupStub>"
         "$<TARGET_FILE:ApexNativeMC>"
         "${CMAKE_CURRENT_SOURCE_DIR}/assets"
-        "${CMAKE_BINARY_DIR}/ApexNativeMC_Setup_0.9.4.exe"
+        "${CMAKE_BINARY_DIR}/ApexNativeMC_Setup_0.9.5.exe"
     DEPENDS ApexPackager ApexSetupStub ApexNativeMC
-    COMMENT "Packaging ApexNativeMC_Setup_0.9.4.exe..."
+    COMMENT "Packaging ApexNativeMC_Setup_0.9.5.exe..."
     VERBATIM
 )
 

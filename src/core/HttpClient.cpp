@@ -1,5 +1,6 @@
 #include "core/HttpClient.h"
 #include "core/Encoding.h"
+#include "core/Logger.h"
 #include "core/WinHandles.h"
 #include "i18n/I18n.h"
 
@@ -314,9 +315,15 @@ HttpResult ExecuteWithRetry(const std::string& url,
         }
         if (i + 1 < attempts) {
             const int delayMs = std::min(8000, 500 * (1 << i));
+            core::log::Warn("HTTP", "Attempt " + std::to_string(i + 1) + "/" + std::to_string(attempts) +
+                                        " failed (" + std::to_string(lastRes.statusCode) + ") for " + url +
+                                        ": " + lastRes.error + " | retry in " + std::to_string(delayMs) + "ms");
             for (int ms = 0; ms < delayMs && !st.stop_requested(); ms += 50) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
             }
+        } else {
+            core::log::Error("HTTP", "Final failure (" + std::to_string(lastRes.statusCode) + ") for " +
+                                         url + ": " + lastRes.error);
         }
     }
     return lastRes;

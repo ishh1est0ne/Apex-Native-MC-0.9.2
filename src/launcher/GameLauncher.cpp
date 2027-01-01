@@ -1,6 +1,7 @@
 #include "launcher/GameLauncher.h"
 #include "core/Crypto.h"
 #include "core/Encoding.h"
+#include "core/Logger.h"
 #include "core/WinHandles.h"
 #include "i18n/I18n.h"
 #include "installer/MojangInstaller.h"
@@ -361,6 +362,10 @@ bool GameLauncher::StartGame(const LaunchOptions& opts,
     fs::create_directories(opts.instanceDir / "logs", ec);
     fs::create_directories(opts.sharedDir / "natives" / core::Utf8ToPath(opts.instance.mcVersion), ec);
     const LaunchCommand cmd = BuildLaunchCommand(opts, versionJson);
+    core::log::Info("Launch", "Starting " + opts.instance.name + " (" + opts.instance.LoaderBadge() +
+                                  ") | java=" + cmd.executable +
+                                  " | uuid=" + (config::NormalizeUuidString(opts.launcherConfig.customUuid).empty() ? "offline" : "custom") +
+                                  " | ram=" + std::to_string(opts.launcherConfig.EffectiveRamMb(opts.instance)) + "MB");
 
     {
         std::lock_guard lock(mutex_);
@@ -431,6 +436,7 @@ bool GameLauncher::StartGame(const LaunchOptions& opts,
             }
             info.launchFailed = true;
             info.error = std::string(i18n::Tr("Не удалось запустить Java (", "Failed to launch Java (")) + cmd.executable + i18n::Tr("), код ошибки Windows: ", "), Windows error code: ") + std::to_string(winErr);
+            core::log::Error("Launch", "CreateProcessW failed (err=" + std::to_string(winErr) + ") java=" + cmd.executable);
             if (onExited) onExited(info);
             return;
         }
@@ -470,6 +476,9 @@ bool GameLauncher::StartGame(const LaunchOptions& opts,
             info.durationSeconds = static_cast<uint64_t>(std::max<int64_t>(0, elapsed.count()));
             info.exitCode = static_cast<uint32_t>(exitCode);
             info.crashed = stats::RecordSessionResult(instDir, info.durationSeconds, info.exitCode, launchFileTime);
+            core::log::Info("Launch", "Game exited | code=" + std::to_string(info.exitCode) +
+                                          " | duration=" + std::to_string(info.durationSeconds) + "s" +
+                                          " | crashed=" + std::string(info.crashed ? "true" : "false"));
         }
 
         running_.store(false, std::memory_order_release);

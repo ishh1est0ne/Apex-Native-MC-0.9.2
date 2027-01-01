@@ -128,7 +128,9 @@ ExportResult ExportClientPack(const config::InstanceConfig& inst,
         const auto& f = files[i];
         if (progressCb) {
             progressCb(static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, files.size())),
-                       std::string(i18n::Tr("Хеширование и копирование: ", "Hashing & copying: ")) + f.relNorm);
+                       std::string(opts.copyFiles
+                           ? i18n::Tr("Хеширование и копирование: ", "Hashing & copying: ")
+                           : i18n::Tr("Хеширование (zero-copy): ", "Hashing (zero-copy): ")) + f.relNorm);
         }
 
         const std::string sha256 = core::crypto::Sha256File(f.src, st);
@@ -137,12 +139,14 @@ ExportResult ExportClientPack(const config::InstanceConfig& inst,
             return res;
         }
 
-        const fs::path dest = opts.outputDir / core::Utf8ToPath(f.relNorm);
-        fs::create_directories(dest.parent_path(), ec);
-        fs::copy_file(f.src, dest, fs::copy_options::overwrite_existing, ec);
-        if (ec) {
-            res.error = std::string(i18n::Tr("Ошибка копирования ", "Copy failed for ")) + f.relNorm + ": " + ec.message();
-            return res;
+        if (opts.copyFiles) {
+            const fs::path dest = opts.outputDir / core::Utf8ToPath(f.relNorm);
+            fs::create_directories(dest.parent_path(), ec);
+            fs::copy_file(f.src, dest, fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                res.error = std::string(i18n::Tr("Ошибка копирования ", "Copy failed for ")) + f.relNorm + ": " + ec.message();
+                return res;
+            }
         }
 
         manifest["files"].push_back(json{

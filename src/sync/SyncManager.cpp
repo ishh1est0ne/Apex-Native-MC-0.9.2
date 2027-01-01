@@ -2,6 +2,7 @@
 #include "core/Crypto.h"
 #include "core/Encoding.h"
 #include "core/HttpClient.h"
+#include "core/Logger.h"
 #include "i18n/I18n.h"
 
 #include <nlohmann/json.hpp>
@@ -202,7 +203,9 @@ FetchManifestResult ParseManifestJson(const std::string& jsonText, const std::st
 
 FetchManifestResult FetchManifest(const std::string& url,
                                   const std::string& authToken,
-                                  std::stop_token st) {
+                                  std::stop_token st,
+                                  int timeoutMs,
+                                  int maxRetries) {
     FetchManifestResult res;
     std::string trimmed = NormalizeManifestUrl(url);
     if (trimmed.empty()) {
@@ -210,8 +213,11 @@ FetchManifestResult FetchManifest(const std::string& url,
         return res;
     }
 
+    core::log::Info("Sync", "Fetching manifest: " + trimmed + " (timeout=" + std::to_string(timeoutMs) + "ms, retries=" + std::to_string(maxRetries) + ")");
     core::http::HttpOptions opts;
     opts.authToken = authToken;
+    opts.timeoutMs = std::max(1000, timeoutMs);
+    opts.maxRetries = std::max(0, maxRetries);
     auto httpRes = core::http::GetString(trimmed, opts, st);
     // Convenience fallback: if /pack/manifest.json returned 404, also try /manifest.json
     if (!httpRes.ok && httpRes.statusCode == 404) {
@@ -219,6 +225,7 @@ FetchManifestResult FetchManifest(const std::string& url,
         if (trimmed.size() > suffix.size() &&
             core::ToLowerAscii(trimmed.substr(trimmed.size() - suffix.size())) == suffix) {
             const std::string altUrl = trimmed.substr(0, trimmed.size() - suffix.size()) + "/manifest.json";
+            core::log::Warn("Sync", "404 on /pack/manifest.json, trying fallback: " + altUrl);
             const auto altRes = core::http::GetString(altUrl, opts, st);
             if (altRes.ok) {
                 trimmed = altUrl;
@@ -227,10 +234,18 @@ FetchManifestResult FetchManifest(const std::string& url,
         }
     }
     if (!httpRes.ok) {
+        core::log::Warn("Sync", "Manifest fetch failed (" + trimmed + "): " + httpRes.error);
         res.error = httpRes.error;
         return res;
     }
-    return ParseManifestJson(httpRes.body, trimmed);
+    auto parsed = ParseManifestJson(httpRes.body, trimmed);
+    if (parsed.ok) {
+        core::log::Info("Sync", "Manifest ok: " + parsed.manifest.name + " v" + parsed.manifest.version +
+                                    " (" + std::to_string(parsed.manifest.files.size()) + " files)");
+    } else {
+        core::log::Error("Sync", "Manifest parse error: " + parsed.error);
+    }
+    return parsed;
 }
 
 SyncPlan ComputeSyncPlan(const fs::path& instanceDir,

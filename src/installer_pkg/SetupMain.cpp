@@ -1,6 +1,7 @@
 #include "AppVersion.h"
 #include "config/Config.h"
 #include "core/Encoding.h"
+#include "core/Logger.h"
 #include "core/WinHandles.h"
 #include "i18n/I18n.h"
 #include "installer_pkg/ArchiveFormat.h"
@@ -90,7 +91,7 @@ void CleanupRenderTarget() {
     if (g_rtv) { g_rtv->Release(); g_rtv = nullptr; }
 }
 
-bool CreateDeviceD3D(HWND hWnd) {
+bool CreateDeviceD3D(HWND hWnd, HRESULT& outHr) {
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
     sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -103,18 +104,39 @@ bool CreateDeviceD3D(HWND hWnd) {
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
     D3D_FEATURE_LEVEL fl{};
-    const D3D_FEATURE_LEVEL fls[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL fls[3] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     HRESULT hr = D3D11CreateDeviceAndSwapChain(
-        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 2, D3D11_SDK_VERSION,
+        nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, fls, 3, D3D11_SDK_VERSION,
         &sd, &g_swapChain, &g_device, &fl, &g_context);
-    if (hr == DXGI_ERROR_UNSUPPORTED) {
+    if (FAILED(hr)) {
+        mcl::core::log::Warn("Setup", "DX11 hardware failed, falling back to WARP (hr=" + std::to_string(hr) + ")");
         hr = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 2, D3D11_SDK_VERSION,
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, fls, 3, D3D11_SDK_VERSION,
             &sd, &g_swapChain, &g_device, &fl, &g_context);
     }
+    outHr = hr;
     if (FAILED(hr)) return false;
     CreateRenderTarget();
     return true;
+}
+
+void EnableDpiAwarenessSafe() {
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (fn && fn(reinterpret_cast<HANDLE>(-4))) return;
+    }
+    SetProcessDPIAware();
+}
+
+fs::path GetWindowsFontsDir() {
+    wchar_t winDir[MAX_PATH]{};
+    const UINT len = GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        return fs::path(winDir) / L"Fonts";
+    }
+    return fs::path(L"C:\\Windows\\Fonts");
 }
 
 void CleanupDeviceD3D() {
@@ -501,7 +523,13 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
         return 0;
     }
 
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const std::string tempEnv = ReadEnvUtf8(L"TEMP");
+    const fs::path setupLogPath = (tempEnv.empty() ? fs::temp_directory_path() : mcl::core::Utf8ToPath(tempEnv)) / L"apex_setup.log";
+    mcl::core::log::Init(setupLogPath, 3);
+    mcl::core::log::Info("Setup", std::string("Apex Native MC Setup ") + mcl::app::kAppVersionDisplay + " starting");
+
+    EnableDpiAwarenessSafe();
 
     g_iconBig = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
     if (!g_iconBig) g_iconBig = static_cast<HICON>(LoadImageW(hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
@@ -573,9 +601,14 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     const BOOL darkTitle = TRUE;
     DwmSetWindowAttribute(g_hwnd, 20, &darkTitle, sizeof(darkTitle));
 
-    if (!CreateDeviceD3D(g_hwnd)) {
+    HRESULT dxHr = S_OK;
+    if (!CreateDeviceD3D(g_hwnd, dxHr)) {
+        mcl::core::log::Error("Setup", "Failed to create DX11 device (hr=" + std::to_string(dxHr) + ")");
+        mcl::core::log::Shutdown();
+        MessageBoxW(nullptr, L"Failed to initialize DirectX 11.\nSee %TEMP%\\apex_setup.log for details.", L"Apex Native MC Setup", MB_OK | MB_ICONERROR);
         CleanupDeviceD3D();
         DestroyWindow(g_hwnd);
+        if (SUCCEEDED(comHr)) CoUninitialize();
         return 1;
     }
 
@@ -594,19 +627,28 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     ImVector<ImWchar> ranges;
     builder.BuildRanges(&ranges);
 
-    auto loadFont = [&](const char* path, float sz) -> ImFont* {
+    const fs::path fontsDir = GetWindowsFontsDir();
+    auto loadFont = [&](const wchar_t* filename, float sz) -> ImFont* {
+        const fs::path full = fontsDir / filename;
         std::error_code ec;
-        if (!fs::is_regular_file(path, ec)) return nullptr;
+        if (!fs::is_regular_file(full, ec)) return nullptr;
+        const std::string utf8 = mcl::core::PathToUtf8(full);
         ImFontConfig cfg;
         cfg.OversampleH = 3;
         cfg.OversampleV = 2;
         cfg.PixelSnapH = true;
-        return io.Fonts->AddFontFromFileTTF(path, sz, &cfg, ranges.Data);
+        return io.Fonts->AddFontFromFileTTF(utf8.c_str(), sz, &cfg, ranges.Data);
     };
-    ImFont* fontSmall = loadFont("C:\\Windows\\Fonts\\segoeui.ttf", 13.0f);
-    ImFont* fontReg   = loadFont("C:\\Windows\\Fonts\\segoeui.ttf", 15.5f);
-    ImFont* fontBold  = loadFont("C:\\Windows\\Fonts\\segoeuib.ttf", 16.5f);
-    ImFont* fontTitle = loadFont("C:\\Windows\\Fonts\\segoeuib.ttf", 24.0f);
+    ImFont* fontSmall = loadFont(L"segoeui.ttf", 13.0f);
+    if (!fontSmall) fontSmall = loadFont(L"arial.ttf", 13.0f);
+    if (!fontSmall) fontSmall = loadFont(L"tahoma.ttf", 13.0f);
+    ImFont* fontReg   = loadFont(L"segoeui.ttf", 15.5f);
+    if (!fontReg) fontReg = loadFont(L"arial.ttf", 15.5f);
+    if (!fontReg) fontReg = loadFont(L"tahoma.ttf", 15.5f);
+    ImFont* fontBold  = loadFont(L"segoeuib.ttf", 16.5f);
+    if (!fontBold) fontBold = loadFont(L"arialbd.ttf", 16.5f);
+    ImFont* fontTitle = loadFont(L"segoeuib.ttf", 24.0f);
+    if (!fontTitle) fontTitle = loadFont(L"arialbd.ttf", 24.0f);
     if (!fontReg) fontReg = io.Fonts->AddFontDefault();
     if (!fontSmall) fontSmall = fontReg;
     if (!fontBold) fontBold = fontReg;
@@ -963,7 +1005,13 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
                             }
                             RegisterUninstaller(targetDir, totalBytes);
                             SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+                            mcl::core::log::Info("Setup", "Installed " + std::to_string(count) + " files to " + mcl::core::PathToUtf8(targetDir));
+                            mcl::core::log::Flush();
+                            std::error_code logEc;
+                            fs::create_directories(targetDir / L"logs", logEc);
+                            fs::copy_file(setupLogPath, targetDir / L"logs" / L"apex_setup.log", fs::copy_options::overwrite_existing, logEc);
                         } else {
+                            mcl::core::log::Error("Setup", "Install failed: " + err);
                             std::lock_guard lock(statusMutex);
                             errorText = err;
                         }
@@ -1038,5 +1086,7 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     if (g_iconBig) DestroyIcon(g_iconBig);
     if (g_iconSmall) DestroyIcon(g_iconSmall);
     UnregisterClassW(wc.lpszClassName, hInstance);
+    mcl::core::log::Shutdown();
+    if (SUCCEEDED(comHr)) CoUninitialize();
     return 0;
 }

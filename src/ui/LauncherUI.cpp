@@ -2,6 +2,7 @@
 #include "AppVersion.h"
 #include "core/Crypto.h"
 #include "core/Encoding.h"
+#include "core/Logger.h"
 #include "core/WinHandles.h"
 #include "i18n/I18n.h"
 
@@ -334,23 +335,41 @@ void LauncherUI::LoadFonts() {
     glyphRanges_.clear();
     builder.BuildRanges(&glyphRanges_);
 
-    auto tryLoad = [&](const char* path, float size) -> ImFont* {
+    fs::path fontsDir(L"C:\\Windows\\Fonts");
+    {
+        wchar_t winDir[MAX_PATH]{};
+        const UINT len = GetWindowsDirectoryW(winDir, MAX_PATH);
+        if (len > 0 && len < MAX_PATH) {
+            fontsDir = fs::path(winDir) / L"Fonts";
+        }
+    }
+
+    auto tryLoad = [&](const wchar_t* filename, float size) -> ImFont* {
+        const fs::path full = fontsDir / filename;
         std::error_code ec;
-        if (!fs::is_regular_file(path, ec)) return nullptr;
+        if (!fs::is_regular_file(full, ec)) return nullptr;
+        const std::string utf8 = core::PathToUtf8(full);
         ImFontConfig cfg;
         cfg.OversampleH = 3;
         cfg.OversampleV = 2;
         cfg.PixelSnapH = true;
-        return io.Fonts->AddFontFromFileTTF(path, size, &cfg, glyphRanges_.Data);
+        return io.Fonts->AddFontFromFileTTF(utf8.c_str(), size, &cfg, glyphRanges_.Data);
     };
 
-    fontSmall_   = tryLoad("C:\\Windows\\Fonts\\segoeui.ttf", 13.0f);
-    fontRegular_ = tryLoad("C:\\Windows\\Fonts\\segoeui.ttf", 15.5f);
-    fontBold_    = tryLoad("C:\\Windows\\Fonts\\segoeuib.ttf", 16.5f);
-    fontMetric_  = tryLoad("C:\\Windows\\Fonts\\segoeuib.ttf", 22.0f);
-    fontTitle_   = tryLoad("C:\\Windows\\Fonts\\segoeuib.ttf", 27.0f);
-    fontMono_    = tryLoad("C:\\Windows\\Fonts\\CascadiaMono.ttf", 13.0f);
-    if (!fontMono_) fontMono_ = tryLoad("C:\\Windows\\Fonts\\consola.ttf", 13.0f);
+    fontSmall_   = tryLoad(L"segoeui.ttf", 13.0f);
+    if (!fontSmall_) fontSmall_ = tryLoad(L"arial.ttf", 13.0f);
+    if (!fontSmall_) fontSmall_ = tryLoad(L"tahoma.ttf", 13.0f);
+    fontRegular_ = tryLoad(L"segoeui.ttf", 15.5f);
+    if (!fontRegular_) fontRegular_ = tryLoad(L"arial.ttf", 15.5f);
+    if (!fontRegular_) fontRegular_ = tryLoad(L"tahoma.ttf", 15.5f);
+    fontBold_    = tryLoad(L"segoeuib.ttf", 16.5f);
+    if (!fontBold_) fontBold_ = tryLoad(L"arialbd.ttf", 16.5f);
+    fontMetric_  = tryLoad(L"segoeuib.ttf", 22.0f);
+    if (!fontMetric_) fontMetric_ = tryLoad(L"arialbd.ttf", 22.0f);
+    fontTitle_   = tryLoad(L"segoeuib.ttf", 27.0f);
+    if (!fontTitle_) fontTitle_ = tryLoad(L"arialbd.ttf", 27.0f);
+    fontMono_    = tryLoad(L"CascadiaMono.ttf", 13.0f);
+    if (!fontMono_) fontMono_ = tryLoad(L"consola.ttf", 13.0f);
 
     if (!fontRegular_) fontRegular_ = io.Fonts->AddFontDefault();
     if (!fontSmall_)   fontSmall_ = fontRegular_;
@@ -2115,9 +2134,19 @@ void LauncherUI::RenderBottomBar(const ThemeConfig& t, float x, float width, flo
     }
 
     const auto snap = tasks_.Snapshot();
+    const auto* selInst = GetSelectedInstance();
+    const bool hasInst = (selInst != nullptr);
+    const bool isRunning = gameLauncher_.IsGameRunning();
+    const bool isBusy = snap.busy;
+    const bool showQuickOffline = hasInst && !isBusy && !isRunning &&
+                                  selInst->kind == config::InstanceKind::Network &&
+                                  currentExtras_.modCount > 0;
+    const float offBtnW = showQuickOffline ? 114.0f : 0.0f;
+    const float offGap = showQuickOffline ? 10.0f : 0.0f;
+
     const float playBtnW = 212.0f;
     const float progLeft = 256.0f;
-    const float progW = std::max(80.0f, width - progLeft - playBtnW - 48.0f);
+    const float progW = std::max(80.0f, width - progLeft - playBtnW - offBtnW - offGap - 48.0f);
     const float nowSec = static_cast<float>(ImGui::GetTime());
 
     if (snap.busy) {
@@ -2146,9 +2175,29 @@ void LauncherUI::RenderBottomBar(const ThemeConfig& t, float x, float width, flo
         dl->AddText(fontBold_, fontBold_->FontSize, ImVec2(wp.x + progLeft + 18, wp.y + 35), ToCol32(t.statusReady), txt.c_str());
     }
 
-    const bool hasInst = (GetSelectedInstance() != nullptr);
-    const bool isRunning = gameLauncher_.IsGameRunning();
-    const bool isBusy = snap.busy;
+    if (showQuickOffline) {
+        const float offX = width - playBtnW - 28.0f - offGap - offBtnW;
+        ImGui::SetCursorPos(ImVec2(offX, 18.0f));
+        const ImVec2 oMin = ImGui::GetCursorScreenPos();
+        const ImVec2 oMax(oMin.x + offBtnW, oMin.y + 48.0f);
+        const bool oPressed = ImGui::InvisibleButton("##OFFLINE_PLAY_BTN", ImVec2(offBtnW, 48.0f));
+        const bool oHov = ImGui::IsItemHovered();
+        DrawThemedSurface(dl, oMin, oMax, t.buttonSurface, t, oHov, oHov, t.playBtnRounding);
+        const char* oLabel = i18n::Tr("Оффлайн", "Offline");
+        const ImVec2 osz = fontRegular_->CalcTextSizeA(fontRegular_->FontSize, offBtnW - 12.0f, 0.0f, oLabel);
+        dl->AddText(fontRegular_, fontRegular_->FontSize,
+                    ImVec2(std::round(oMin.x + (offBtnW - osz.x) * 0.5f),
+                           std::round(oMin.y + (48.0f - osz.y) * 0.5f - 0.5f)),
+                    ToCol32(oHov ? t.textAccent : t.textPrimary), oLabel);
+        if (oHov) {
+            ShowStyledTooltip(t, fontSmall_, i18n::Tr(
+                "Запустить локально без проверки обновлений и ожидания таймаута",
+                "Launch locally without checking updates or waiting for timeout"));
+        }
+        if (oPressed) {
+            TriggerLaunchSelected(true);
+        }
+    }
 
     ImGui::SetCursorPos(ImVec2(width - playBtnW - 28.0f, 18.0f));
     const ImVec2 bBase = ImGui::GetCursorScreenPos();
@@ -2932,9 +2981,39 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
         ImGui::Spacing();
 
         ImGui::TextUnformatted(i18n::Tr("Пароль (необязательно):", "Password (optional):"));
+        ImGui::SameLine(270.0f);
+        ImGui::TextUnformatted(i18n::Tr("Версия пакета:", "Pack version:"));
         ImGui::SetNextItemWidth(250.0f);
         ImGui::InputTextWithHint("##es_tok", i18n::Tr("Пусто = без пароля", "Empty = no password"),
                                  easyShareTokenBuf_, sizeof(easyShareTokenBuf_), ImGuiInputTextFlags_Password);
+        ImGui::SameLine(270.0f);
+        ImGui::SetNextItemWidth(110.0f);
+        ImGui::InputTextWithHint("##es_ver", "1.0.0", exportPackVerBuf_, sizeof(exportPackVerBuf_));
+        ImGui::SameLine(0, 6);
+        if (ImGui::Button("+0.0.1##es_bump", ImVec2(66, 0))) {
+            std::string v = core::Trim(exportPackVerBuf_);
+            if (v.empty()) {
+                v = "1.0.1";
+            } else {
+                const size_t dot = v.rfind('.');
+                if (dot != std::string::npos && dot + 1 < v.size()) {
+                    const std::string tail = v.substr(dot + 1);
+                    bool allDigits = true;
+                    for (unsigned char ch : tail) {
+                        if (!std::isdigit(ch)) { allDigits = false; break; }
+                    }
+                    if (allDigits) {
+                        const int next = std::atoi(tail.c_str()) + 1;
+                        v = v.substr(0, dot + 1) + std::to_string(next);
+                    } else {
+                        v += ".1";
+                    }
+                } else {
+                    v += ".1";
+                }
+            }
+            CopyToBuf(exportPackVerBuf_, sizeof(exportPackVerBuf_), v);
+        }
         ImGui::Spacing();
 
         const std::string shareIp = core::Trim(easyShareIpBuf_).empty() ? "127.0.0.1" : core::Trim(easyShareIpBuf_);
@@ -2951,8 +3030,8 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
         ImGui::TextColored(t.textAccent, "%s", i18n::Tr("Ссылка для друга:", "Link for your friend:"));
         ImGui::TextColored(t.textPrimary, "%s", manifestUrlPreview.c_str());
         ImGui::TextColored(t.textMuted, "%s", i18n::Tr(
-            "Встроенный сервер сам раздаёт файлы с поддержкой докачки. Держите лаунчер открытым, пока друг качает.",
-            "Built-in server serves files directly without Python/Node. Keep the launcher open while your friend downloads."));
+            "Zero-copy: файлы раздаются напрямую из сборки без дублирования на диске (только manifest.json ~200 КБ).",
+            "Zero-copy: serves files directly from your instance without duplicating gigabytes (only manifest.json ~200 KB)."));
         ImGui::PopFont();
         ImGui::EndChild();
         ImGui::PopStyleVar();
@@ -3077,30 +3156,44 @@ void LauncherUI::RenderModalExportPack(const ThemeConfig& t, float alpha, float 
                           ImVec2(252, 36))) {
             const config::InstanceConfig instCopy = *inst;
             const fs::path instDir = config::GetInstanceDir(rootDir_, instCopy);
-            const fs::path outDir = rootDir_ / "shared_packs" / core::Utf8ToPath(instCopy.id);
+            const fs::path manifestDir = rootDir_ / "shared_manifests" / core::Utf8ToPath(instCopy.id);
+            const fs::path legacyDir = rootDir_ / "shared_packs" / core::Utf8ToPath(instCopy.id);
             const std::string ip = core::Trim(easyShareIpBuf_).empty() ? "127.0.0.1" : core::Trim(easyShareIpBuf_);
             const int port = std::clamp(easySharePort_, 1, 65535);
             const std::string token = core::Trim(easyShareTokenBuf_);
+            const std::string ver = core::Trim(exportPackVerBuf_).empty()
+                ? (instCopy.packVersion.empty() ? "1.0.0" : instCopy.packVersion)
+                : core::Trim(exportPackVerBuf_);
 
             exporter::ClientExportOptions opts;
-            opts.outputDir = outDir;
+            opts.outputDir = manifestDir;
             opts.baseUrl = "http://" + ip + ":" + std::to_string(port) + "/pack/";
-            opts.packVersion = instCopy.packVersion.empty() ? "1.0.0" : instCopy.packVersion;
+            opts.packVersion = ver;
             opts.trackedDirs = {"mods", "config", "resourcepacks"};
+            opts.copyFiles = false;
 
-            tasks_.StartTask(i18n::Tr("Подготовка раздачи", "Preparing pack share"), [this, instCopy, instDir, opts, outDir, port, token, ip](core::TaskManager& tm, std::stop_token st) {
+            tasks_.StartTask(i18n::Tr("Подготовка раздачи", "Preparing pack share"), [this, instCopy, instDir, manifestDir, legacyDir, opts, port, token, ip, ver](core::TaskManager& tm, std::stop_token st) {
+                std::error_code rmEc;
+                if (fs::exists(legacyDir, rmEc)) {
+                    fs::remove_all(legacyDir, rmEc);
+                    core::log::Info("PackShare", "Cleaned up legacy shared_packs folder: " + core::PathToUtf8(legacyDir));
+                }
                 const auto res = exporter::ExportClientPack(instCopy, instDir, opts, [&](float pr, const std::string& txt) { tm.SetProgress(pr, txt); }, st);
                 if (st.stop_requested()) return;
-                tm.PostUiEvent([this, res, outDir, port, token, ip]() {
+                tm.PostUiEvent([this, res, instId = instCopy.id, instDir, port, token, ip, ver]() {
                     if (!res.ok) {
                         ShowToast(i18n::Tr("Ошибка экспорта", "Export failed"), res.error, true);
                         return;
                     }
+                    if (auto* target = config_.FindInstance(instId)) {
+                        target->packVersion = ver;
+                        SaveConfig();
+                    }
                     std::string srvErr;
-                    if (shareServer_.Start(outDir, port, token, srvErr)) {
+                    if (shareServer_.Start(instDir, port, token, srvErr, res.manifestPath, {"mods", "config", "resourcepacks"})) {
                         const std::string url = "http://" + ip + ":" + std::to_string(shareServer_.ActivePort()) + "/pack/manifest.json";
                         CopyTextToClipboard(url);
-                        ShowToast(i18n::Tr("Раздача запущена!", "Sharing started!"),
+                        ShowToast(i18n::Tr("Раздача запущена (zero-copy)!", "Sharing started (zero-copy)!"),
                                   std::string(i18n::Tr("Ссылка скопирована: ", "Copied link: ")) + url);
                     } else {
                         ShowToast(i18n::Tr("Не удалось запустить сервер", "Failed to start server"), srvErr, true);
@@ -3332,6 +3425,19 @@ void LauncherUI::RenderModalSettings(const ThemeConfig& t, float alpha, float yO
             ImGui::Spacing();
             ImGui::Separator();
             ImGui::Spacing();
+            if (ImGui::Button(i18n::Tr("Открыть лог лаунчера", "Open launcher log"), ImVec2(220, 32))) {
+                const fs::path logPath = core::log::GetLogPath();
+                std::error_code lec;
+                if (!logPath.empty() && fs::is_regular_file(logPath, lec)) {
+                    const std::wstring args = L"/select,\"" + logPath.wstring() + L"\"";
+                    ShellExecuteW(nullptr, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+                } else {
+                    const fs::path logsDir = rootDir_ / "logs";
+                    fs::create_directories(logsDir, lec);
+                    OpenPathInShell(logsDir);
+                }
+            }
+            ImGui::SameLine(0, 12);
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(t.statusError.x, t.statusError.y, t.statusError.z, 0.16f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(t.statusError.x, t.statusError.y, t.statusError.z, 0.32f));
             ImGui::PushStyleColor(ImGuiCol_Text, t.statusError);

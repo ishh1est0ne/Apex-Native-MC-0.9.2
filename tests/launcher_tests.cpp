@@ -2,6 +2,7 @@
 #include "core/Crypto.h"
 #include "core/Encoding.h"
 #include "core/HttpClient.h"
+#include "core/Logger.h"
 #include "discord/DiscordRPC.h"
 #include "exporter/PackExporter.h"
 #include "i18n/I18n.h"
@@ -15,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -586,6 +588,133 @@ static void TestEasyShareAnd094Helpers() {
     CHECK(mcl::sync::IsProtectedPath("mods/_apex_offline_lan.jar"));
 }
 
+static void Test095CompatibilityAndEdgeCases() {
+    const fs::path base = fs::temp_directory_path() / mcl::core::Utf8ToPath("mcl_test_095_Тест Юзер's (ПК)");
+    fs::remove_all(base);
+
+    // 1. Logger init, Cyrillic path, 5-file rotation, system banner
+    const fs::path logPath = base / "logs" / "apex_launcher.log";
+    for (int i = 0; i < 6; ++i) {
+        mcl::core::log::Init(logPath, 5);
+        mcl::core::log::Info("Test", "Run #" + std::to_string(i));
+        mcl::core::log::LogSystemBanner("0.9.5", "TestGPU", false, base);
+        mcl::core::log::Shutdown();
+    }
+    CHECK(fs::is_regular_file(logPath));
+    CHECK(fs::is_regular_file(base / "logs" / "apex_launcher.1.log"));
+    CHECK(fs::is_regular_file(base / "logs" / "apex_launcher.4.log"));
+    CHECK(!fs::is_regular_file(base / "logs" / "apex_launcher.5.log"));
+    const std::string logContent = ReadTextFile(logPath);
+    CHECK(logContent.find("Run #5") != std::string::npos);
+    CHECK(logContent.find("static /MT") != std::string::npos);
+
+    // 2. Zero-copy ExportClientPack + PackShareServer strict whitelist + Cyrillic/spaces/apostrophe
+    const fs::path instDir = base / mcl::core::Utf8ToPath("Сборка '1");
+    const fs::path manifestDir = base / "shared_manifest";
+    WriteTextFile(instDir / "mods" / "create.jar", "CREATE_MOD");
+    WriteTextFile(instDir / "mods" / "_apex_offline_lan.jar", "SECRET_LAN");
+    WriteTextFile(instDir / "config" / "cfg.toml", "k=v\n");
+    WriteTextFile(instDir / "resourcepacks" / mcl::core::Utf8ToPath("Мой Пак.zip"), "RP_DATA");
+    WriteTextFile(instDir / "saves" / "W" / "level.dat", "SAVE_SECRET");
+    WriteTextFile(instDir / "options.txt", "OPTIONS_SECRET");
+    WriteTextFile(instDir / "untracked" / "foo.txt", "UNTRACKED_SECRET");
+    WriteTextFile(base / "secret.txt", "PARENT_SECRET");
+
+    mcl::config::InstanceConfig inst;
+    inst.id = "pack_095";
+    inst.name = "Тест Сборка '1";
+    inst.mcVersion = "1.21.1";
+    inst.loader = mcl::config::LoaderType::NeoForge;
+    inst.loaderVersion = "21.1.241";
+
+    mcl::exporter::ClientExportOptions eopts;
+    eopts.outputDir = manifestDir;
+    eopts.baseUrl = "http://127.0.0.1:8080/pack/";
+    eopts.packVersion = "1.2.3";
+    eopts.trackedDirs = {"mods", "config", "resourcepacks"};
+    eopts.copyFiles = false;
+
+    const auto eres = mcl::exporter::ExportClientPack(inst, instDir, eopts);
+    CHECK(eres.ok && eres.filesExported == 3);
+    CHECK(fs::is_regular_file(manifestDir / "manifest.json"));
+    // Zero-copy check: NO mod/config/resourcepack files duplicated into manifestDir
+    CHECK(!fs::exists(manifestDir / "mods"));
+    CHECK(!fs::exists(manifestDir / "config"));
+    CHECK(!fs::exists(manifestDir / "resourcepacks"));
+
+    mcl::net::PackShareServer srv;
+    std::string srvErr;
+    CHECK(srv.Start(instDir, 0, "", srvErr, eres.manifestPath, {"mods", "config", "resourcepacks"}));
+    const std::string host = "http://127.0.0.1:" + std::to_string(srv.ActivePort());
+
+    // Allowed routes -> 200 OK
+    const auto rMan1 = mcl::core::http::GetString(host + "/pack/manifest.json", {"", 4000, 1});
+    CHECK(rMan1.ok && rMan1.body.find("\"1.2.3\"") != std::string::npos);
+    const auto rMan2 = mcl::core::http::GetString(host + "/manifest.json", {"", 4000, 1});
+    CHECK(rMan2.ok && rMan2.body.find("\"1.2.3\"") != std::string::npos);
+    const auto rMod = mcl::core::http::GetString(host + "/pack/mods/create.jar", {"", 4000, 1});
+    CHECK(rMod.ok && rMod.body == "CREATE_MOD");
+    // Percent-encoded Cyrillic + space filename
+    const auto rRp = mcl::core::http::GetString(
+        host + "/pack/resourcepacks/%D0%9C%D0%BE%D0%B9%20%D0%9F%D0%B0%D0%BA.zip", {"", 4000, 1});
+    CHECK(rRp.ok && rRp.body == "RP_DATA");
+
+    // Blocked routes -> strictly 403
+    const auto bSave = mcl::core::http::GetString(host + "/pack/saves/W/level.dat", {"", 4000, 1});
+    CHECK(!bSave.ok && bSave.statusCode == 403);
+    const auto bOpt = mcl::core::http::GetString(host + "/pack/options.txt", {"", 4000, 1});
+    CHECK(!bOpt.ok && bOpt.statusCode == 403);
+    const auto bLan = mcl::core::http::GetString(host + "/pack/mods/_apex_offline_lan.jar", {"", 4000, 1});
+    CHECK(!bLan.ok && bLan.statusCode == 403);
+    const auto bUntracked = mcl::core::http::GetString(host + "/pack/untracked/foo.txt", {"", 4000, 1});
+    CHECK(!bUntracked.ok && bUntracked.statusCode == 403);
+    const auto bTrav = mcl::core::http::GetString(host + "/pack/..%2Fsecret.txt", {"", 4000, 1});
+    CHECK(!bTrav.ok && (bTrav.statusCode == 403 || bTrav.statusCode == 404));
+    srv.Stop();
+
+    // 3. Corrupted JSON resilience (empty, garbage, UTF-8 BOM)
+    const fs::path badCfg = base / "bad_cfg.json";
+    WriteTextFile(badCfg, "");
+    CHECK(!mcl::config::LoadConfig(badCfg).playerName.empty());
+    WriteTextFile(badCfg, "{not valid json!!!");
+    CHECK(!mcl::config::LoadConfig(badCfg).playerName.empty());
+    WriteTextFile(badCfg, "\xEF\xBB\xBF{\"player_name\":\"BomUser\"}");
+    (void)mcl::config::LoadConfig(badCfg);
+
+    WriteTextFile(instDir / "instance_stats.json", "CORRUPT{{{");
+    const auto badStats = mcl::stats::LoadInstanceStats(instDir);
+    CHECK(badStats.totalPlaytimeSeconds == 0);
+
+    CHECK(!mcl::sync::ParseManifestJson("").ok);
+    CHECK(!mcl::sync::ParseManifestJson("garbage").ok);
+    CHECK(!mcl::sync::ParseManifestJson("[]").ok);
+
+    // 4. Deep Cyrillic path + 120-library classpath BuildLaunchCommand
+    const fs::path sharedDeep = base / mcl::core::Utf8ToPath("общий кэш (тест)");
+    json bigLibs = json::array();
+    for (int i = 0; i < 120; ++i) {
+        const std::string ver = "1." + std::to_string(i);
+        const std::string jarRel = "com/apex/lib" + std::to_string(i) + "/" + ver + "/lib" + std::to_string(i) + "-" + ver + ".jar";
+        WriteTextFile(sharedDeep / "libraries" / jarRel, "J");
+        bigLibs.push_back(json{{"name", "com.apex:lib" + std::to_string(i) + ":" + ver}});
+    }
+    json bigVer = {{"id", "neoforge-21.1.241"}, {"mainClass", "cpw.mods.bootstraplauncher.BootstrapLauncher"}, {"libraries", bigLibs}, {"arguments", {{"jvm", json::array()}, {"game", json::array()}}}};
+    mcl::config::LauncherConfig lcfg;
+    mcl::launcher::LaunchOptions lopts{lcfg, inst, sharedDeep, instDir};
+    const auto lcmd = mcl::launcher::BuildLaunchCommand(lopts, bigVer);
+    CHECK(!lcmd.fullCommandLine.empty() && lcmd.fullCommandLine.size() > 8000);
+
+    // 5. Fast FetchManifest failure on unreachable port
+    const auto tStart = std::chrono::steady_clock::now();
+    const auto failMan = mcl::sync::FetchManifest("http://127.0.0.1:59999/pack/manifest.json", {}, {}, 1500, 1);
+    const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - tStart).count();
+    CHECK(!failMan.ok);
+    CHECK(elapsedMs < 10000);
+
+    fs::remove_all(base);
+}
+
 int main() {
     const std::string savedLang = mcl::config::ReadPreferredLanguage();
 
@@ -600,11 +729,12 @@ int main() {
     TestJavaSelectionAndNeoForgeClasspath();
     TestJavaPriorityAndLocalization();
     TestEasyShareAnd094Helpers();
+    Test095CompatibilityAndEdgeCases();
 
     mcl::config::WritePreferredLanguage(savedLang);
 
     if (g_failures == 0) {
-        std::cout << "ALL APEX NATIVE MC 0.9.4 TESTS PASSED\n";
+        std::cout << "ALL APEX NATIVE MC 0.9.5 TESTS PASSED\n";
         return 0;
     }
     std::cerr << "TESTS FAILED: " << g_failures << "\n";

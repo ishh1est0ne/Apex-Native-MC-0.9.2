@@ -2,6 +2,7 @@
 #include "core/Crypto.h"
 #include "core/Encoding.h"
 #include "core/HttpClient.h"
+#include "core/Logger.h"
 #include "core/WinHandles.h"
 #include "i18n/I18n.h"
 
@@ -195,7 +196,18 @@ bool ExtractJarToDir(const fs::path& jarPath, const fs::path& destDir, std::stop
     DWORD exitCode = 1;
     std::string err;
     if (!RunProcessCapture(cmd, destDir, nullptr, st, exitCode, err) || exitCode != 0) {
-        return false;
+        core::log::Warn("Installer", "tar.exe failed for " + core::PathToUtf8(jarPath.filename()) +
+                                         " (code " + std::to_string(exitCode) + "), trying PowerShell Expand-Archive");
+        exitCode = 1;
+        err.clear();
+        const std::wstring psCmd =
+            L"powershell.exe -NoProfile -NonInteractive -Command \"Expand-Archive -LiteralPath '" +
+            jarPath.wstring() + L"' -DestinationPath '" + destDir.wstring() + L"' -Force\"";
+        if (!RunProcessCapture(psCmd, destDir, nullptr, st, exitCode, err) || exitCode != 0) {
+            core::log::Error("Installer", "ExtractJarToDir failed for " + core::PathToUtf8(jarPath.filename()) +
+                                              " (code " + std::to_string(exitCode) + "): " + err);
+            return false;
+        }
     }
     fs::remove_all(destDir / "META-INF", ec);
     return true;

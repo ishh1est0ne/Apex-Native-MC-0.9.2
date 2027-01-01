@@ -40,7 +40,9 @@ public:
     bool Start(const std::filesystem::path& rootDir,
                int port,
                const std::string& authToken,
-               std::string& outError);
+               std::string& outError,
+               const std::filesystem::path& manifestOverride = {},
+               const std::vector<std::string>& allowedDirs = {});
     void Stop();
 
     bool IsRunning() const { return running_.load(std::memory_order_acquire); }
@@ -59,6 +61,8 @@ private:
 
     mutable std::mutex mutex_;
     std::filesystem::path rootDir_;
+    std::filesystem::path manifestOverride_;
+    std::vector<std::string> allowedDirs_;
     std::string authToken_;
     uintptr_t listenSocket_ = static_cast<uintptr_t>(~uintptr_t{0});
     std::jthread acceptThread_;

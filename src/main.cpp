@@ -1,3 +1,7 @@
+#include "AppVersion.h"
+#include "config/Config.h"
+#include "core/Encoding.h"
+#include "core/Logger.h"
 #include "i18n/I18n.h"
 #include "ui/LauncherUI.h"
 #include "resource.h"
@@ -9,12 +13,16 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <dxgi.h>
+#include <objbase.h>
 #include <shellapi.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
+#include <string>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -61,7 +69,7 @@ void CleanupRenderTarget() {
     }
 }
 
-bool CreateDeviceD3D(HWND hWnd) {
+bool CreateDeviceD3D(HWND hWnd, std::string& outGpuDesc, bool& outUsedWarp, HRESULT& outLastHr) {
     DXGI_SWAP_CHAIN_DESC sd{};
     sd.BufferCount = 2;
     sd.BufferDesc.Width = 0;
@@ -78,20 +86,60 @@ bool CreateDeviceD3D(HWND hWnd) {
     sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
 
     D3D_FEATURE_LEVEL featureLevel{};
-    const D3D_FEATURE_LEVEL featureLevelArray[2] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+    const D3D_FEATURE_LEVEL featureLevels[5] = {
+        D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+        D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_9_3
+    };
+    outUsedWarp = false;
     HRESULT res = D3D11CreateDeviceAndSwapChain(
         nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        featureLevelArray, 2, D3D11_SDK_VERSION, &sd,
+        featureLevels, 5, D3D11_SDK_VERSION, &sd,
         &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
-    if (res == DXGI_ERROR_UNSUPPORTED) {
+    if (res == E_INVALIDARG) {
+        // Older Windows 7/8/10 runtime without FL 11_1 support
         res = D3D11CreateDeviceAndSwapChain(
-            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
-            featureLevelArray, 2, D3D11_SDK_VERSION, &sd,
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+            featureLevels + 1, 4, D3D11_SDK_VERSION, &sd,
             &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
     }
+    if (FAILED(res)) {
+        mcl::core::log::Warn("DX11", "Hardware device failed, falling back to WARP software renderer (hr=" + std::to_string(res) + ")");
+        outUsedWarp = true;
+        res = D3D11CreateDeviceAndSwapChain(
+            nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
+            featureLevels + 1, 4, D3D11_SDK_VERSION, &sd,
+            &g_pSwapChain, &g_pd3dDevice, &featureLevel, &g_pd3dDeviceContext);
+    }
+    outLastHr = res;
     if (FAILED(res)) return false;
+
+    IDXGIDevice* dxgiDev = nullptr;
+    if (SUCCEEDED(g_pd3dDevice->QueryInterface(IID_PPV_ARGS(&dxgiDev))) && dxgiDev) {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgiDev->GetAdapter(&adapter)) && adapter) {
+            DXGI_ADAPTER_DESC desc{};
+            if (SUCCEEDED(adapter->GetDesc(&desc))) {
+                outGpuDesc = mcl::core::WideToUtf8(desc.Description);
+            }
+            adapter->Release();
+        }
+        dxgiDev->Release();
+    }
+
     CreateRenderTarget();
     return true;
+}
+
+void EnableDpiAwarenessSafe() {
+    using SetDpiCtxFn = BOOL(WINAPI*)(HANDLE);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        auto fn = reinterpret_cast<SetDpiCtxFn>(GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+        if (fn && fn(reinterpret_cast<HANDLE>(-4) /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */)) {
+            return;
+        }
+    }
+    SetProcessDPIAware();
 }
 
 void CleanupDeviceD3D() {
@@ -285,37 +333,35 @@ LRESULT WINAPI WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 LONG WINAPI ApexCrashFilter(EXCEPTION_POINTERS* ep) {
     wchar_t exePath[MAX_PATH]{};
+    std::filesystem::path crashLog;
     const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     if (len > 0 && len < MAX_PATH) {
-        const std::filesystem::path logPath = std::filesystem::path(exePath).parent_path() / L"launcher_crash.log";
-        HANDLE h = CreateFileW(logPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h != INVALID_HANDLE_VALUE) {
-            char buf[256]{};
-            const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
-            const uintptr_t addr = (ep && ep->ExceptionRecord)
-                ? reinterpret_cast<uintptr_t>(ep->ExceptionRecord->ExceptionAddress) : 0;
-            const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-            const int n = std::snprintf(buf, sizeof(buf),
-                "Apex Native MC native crash\r\nExceptionCode: 0x%08lX\r\nAddress: 0x%llX\r\nOffset: 0x%llX\r\n",
-                code,
-                static_cast<unsigned long long>(addr),
-                static_cast<unsigned long long>(addr >= base ? (addr - base) : 0));
-            if (n > 0) {
-                DWORD written = 0;
-                WriteFile(h, buf, static_cast<DWORD>(n), &written, nullptr);
-            }
-            CloseHandle(h);
-        }
+        crashLog = std::filesystem::path(exePath).parent_path() / L"launcher_crash.log";
     }
+    mcl::core::log::WriteCrashReport(ep, crashLog);
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void ApexTerminateHandler() {
+    wchar_t exePath[MAX_PATH]{};
+    std::filesystem::path crashLog;
+    const DWORD len = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        crashLog = std::filesystem::path(exePath).parent_path() / L"launcher_crash.log";
+    }
+    mcl::core::log::WriteCrashReport(nullptr, crashLog);
+    std::abort();
 }
 
 } // namespace
 
 int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const std::filesystem::path rootDir = mcl::config::GetDefaultRootDir();
+    mcl::core::log::Init(rootDir / "logs" / "apex_launcher.log", 5);
+    std::set_terminate(ApexTerminateHandler);
     SetUnhandledExceptionFilter(ApexCrashFilter);
-    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    EnableDpiAwarenessSafe();
 
     g_appIconBig = static_cast<HICON>(LoadImageW(
         hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
@@ -361,12 +407,23 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     const BOOL darkMode = TRUE;
     DwmSetWindowAttribute(g_hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkMode, sizeof(darkMode));
 
-    if (!CreateDeviceD3D(g_hwnd)) {
+    std::string gpuDesc;
+    bool usedWarp = false;
+    HRESULT dxHr = S_OK;
+    if (!CreateDeviceD3D(g_hwnd, gpuDesc, usedWarp, dxHr)) {
+        mcl::core::log::Error("DX11", "Fatal: failed to create D3D11 device (hr=" + std::to_string(dxHr) + ")");
+        mcl::core::log::Shutdown();
+        MessageBoxW(nullptr,
+                    L"Failed to initialize DirectX 11 (hardware and WARP).\nCheck logs\\apex_launcher.log for details.",
+                    L"Apex Native MC", MB_OK | MB_ICONERROR);
         CleanupDeviceD3D();
         DestroyWindow(g_hwnd);
         UnregisterClassW(wc.lpszClassName, wc.hInstance);
+        if (SUCCEEDED(comHr)) CoUninitialize();
         return 1;
     }
+
+    mcl::core::log::LogSystemBanner(mcl::app::kAppVersionDisplay, gpuDesc, usedWarp, rootDir);
 
     AddTrayIcon(g_hwnd);
     ShowWindow(g_hwnd, SW_SHOWDEFAULT);
@@ -452,5 +509,8 @@ int APIENTRY wWinMain(HINSTANCE hInstance, HINSTANCE, LPWSTR, int) {
     if (g_appIconBig) DestroyIcon(g_appIconBig);
     if (g_appIconSmall) DestroyIcon(g_appIconSmall);
     UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    mcl::core::log::Info("Boot", "Clean shutdown complete");
+    mcl::core::log::Shutdown();
+    if (SUCCEEDED(comHr)) CoUninitialize();
     return 0;
 }
